@@ -1,9 +1,62 @@
-import tkinter as tk
-from tkinter import ttk, filedialog
+import os
+import sys
 import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+from pathlib import Path
+import json
+from yt_dlp import YoutubeDL
 
-from youtube import search_song, download_video
+if getattr(sys, "frozen", False):
+    BASE_DIR = sys._MEIPASS
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+FFMPEG_DIR = os.path.join(BASE_DIR, "bin")
+LOGO_FILE = os.path.join(BASE_DIR, "KuroiYFetch logo.ico")
+
+
+def search_song(song_name):
+    ydl_opts = {
+        "quiet": True,
+        "extract_flat": True,
+    }
+    with YoutubeDL(ydl_opts) as ydl:
+        result = ydl.extract_info(f"ytsearch5:{song_name}", download=False)
+        if result and "entries" in result:
+            return result["entries"]
+    return []
+
+
+def download_video(url, save_path, mode, progress_callback=None):
+    if mode == "audio":
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": f"{save_path}/%(title)s.%(ext)s",
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_DIR,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    else:
+        ydl_opts = {
+            "format": "bestvideo+bestaudio/best",
+            "outtmpl": f"{save_path}/%(title)s.%(ext)s",
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_DIR,
+        }
+
+    if progress_callback:
+        ydl_opts["progress_hooks"] = [progress_callback]
+
+    with YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
 
 # =========================================================
 # GLOBAL VARIABLES
@@ -14,8 +67,29 @@ selected_url = None
 
 current_mode = "individual"
 is_downloading = False
+progress_bar = None
 
 SEARCH_PLACEHOLDER = "Search here or paste link..."
+SETTINGS_FILE = Path(os.getenv("APPDATA", str(Path.home()))) / "KuroiYFetch" / "settings.json"
+
+
+def load_theme():
+    """Return the user's saved theme, or light mode the first time."""
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
+            return json.load(file).get("theme", "light")
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return "light"
+
+
+def save_theme(theme_name):
+    """Save the selected theme without interrupting the app if saving fails."""
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as file:
+            json.dump({"theme": theme_name}, file)
+    except OSError:
+        pass
 
 
 # =========================================================
@@ -28,6 +102,11 @@ window.title("🎵 KuroiYFetch YouTube Downloader")
 window.geometry("950x720")
 window.minsize(750, 600)
 
+try:
+    window.iconbitmap(LOGO_FILE)
+except tk.TclError:
+    pass
+
 window.columnconfigure(0, weight=1)
 window.rowconfigure(2, weight=1)
 
@@ -36,8 +115,10 @@ window.rowconfigure(2, weight=1)
 # VARIABLES
 # =========================================================
 
-folder_var = tk.StringVar()
+default_downloads = str(Path.home() / "Downloads")
+folder_var = tk.StringVar(value=default_downloads)
 download_mode = tk.StringVar(value="Audio (MP3)")
+theme_var = tk.StringVar(value=load_theme())
 
 
 # =========================================================
@@ -64,6 +145,109 @@ def get_search_text():
         return ""
 
     return text
+
+
+# =========================================================
+# THEME
+# =========================================================
+
+def apply_theme():
+    """Paint normal Tk widgets using the selected light or dark palette."""
+
+    dark_mode = theme_var.get() == "dark"
+
+    if dark_mode:
+        colors = {
+            "background": "#111827",
+            "surface": "#1f2937",
+            "input": "#0f172a",
+            "text": "#f9fafb",
+            "accent": "#2563eb",
+            "selection": "#1d4ed8",
+        }
+        theme_button.config(text="☀ LIGHT MODE")
+    else:
+        colors = {
+            "background": "#f3f4f6",
+            "surface": "#ffffff",
+            "input": "#ffffff",
+            "text": "#111827",
+            "accent": "#2563eb",
+            "selection": "#bfdbfe",
+        }
+        theme_button.config(text="🌙 DARK MODE")
+
+    # ttk widgets (Combobox, Scrollbar, Progressbar) use a Style instead of
+    # the usual bg/fg options used by normal Tk widgets.
+    style = ttk.Style(window)
+    style.theme_use("clam")
+    style.configure(
+        "TCombobox",
+        fieldbackground=colors["input"],
+        background=colors["surface"],
+        foreground=colors["text"],
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", colors["input"])],
+        foreground=[("readonly", colors["text"])],
+    )
+    style.configure(
+        "Horizontal.TProgressbar",
+        background=colors["accent"],
+        troughcolor=colors["input"],
+    )
+
+    window.config(bg=colors["background"])
+
+    def paint_children(parent):
+        """Walk through every widget so frames inside frames are themed too."""
+        for widget in parent.winfo_children():
+            if isinstance(widget, ttk.Widget):
+                paint_children(widget)
+                continue
+            elif isinstance(widget, (tk.Toplevel, tk.Frame, tk.LabelFrame)):
+                widget.config(bg=colors["background"])
+                if isinstance(widget, tk.LabelFrame):
+                    widget.config(fg=colors["text"])
+            elif isinstance(widget, tk.Label):
+                widget.config(bg=colors["background"], fg=colors["text"])
+            elif isinstance(widget, tk.Button):
+                widget.config(
+                    bg=colors["surface"],
+                    fg=colors["text"],
+                    activebackground=colors["accent"],
+                    activeforeground="#ffffff",
+                )
+
+            elif isinstance(widget, (tk.Entry, tk.Text)):
+                widget.config(
+                    bg=colors["input"],
+                    fg=colors["text"],
+                    insertbackground=colors["text"],
+                    selectbackground=colors["selection"],
+                    selectforeground=colors["text"],
+                )
+            elif isinstance(widget, tk.Listbox):
+                widget.config(
+                    bg=colors["input"],
+                    fg=colors["text"],
+                    selectbackground=colors["selection"],
+                    selectforeground=colors["text"],
+                )
+            elif isinstance(widget, tk.Canvas):
+                widget.config(bg=colors["background"])
+
+            paint_children(widget)
+
+    paint_children(window)
+
+
+def toggle_theme():
+    """Switch themes, repaint the interface, and remember the choice."""
+    theme_var.set("light" if theme_var.get() == "dark" else "dark")
+    apply_theme()
+    save_theme(theme_var.get())
 
 
 # =========================================================
@@ -429,7 +613,12 @@ def update_progress(data):
     try:
 
         if data["status"] == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            downloaded = data.get("downloaded_bytes", 0)
+            if total > 0:
+                percent_num = (downloaded / total) * 100
 
+                window.after(0, lambda p=percent_num: progress_bar.config(value=p))
             percent = data.get(
                 "_percent_str",
                 "0%"
@@ -457,9 +646,9 @@ def update_progress(data):
 
             window.after(
                 0,
-                lambda:
-                progress_label.config(
-                    text="🔄 Processing file..."
+                lambda: (
+                    progress_bar.config(value=100),
+                    progress_label.config(text="🔄 Processing file...")
                 )
             )
 
@@ -521,6 +710,8 @@ def download_current():
     progress_label.config(
         text="⏳ Preparing download..."
     )
+
+    progress_bar.config(value=0)
 
     status.config(
         text="⬇ Starting download..."
@@ -937,6 +1128,7 @@ def open_bulk_popup():
         side="left",
         padx=4
     )
+    apply_theme()
 
 
 # =========================================================
@@ -990,6 +1182,8 @@ def start_bulk_download(songs):
     progress_label.config(
         text="⏳ Preparing..."
     )
+
+    progress_bar.config(value=0)
 
     def worker():
 
@@ -1207,6 +1401,22 @@ bulk_button = tk.Button(
 bulk_button.pack(
     side="left",
     padx=5
+)
+
+
+theme_button = tk.Button(
+    mode_frame,
+    text="🌙 DARK MODE",
+    font=("Arial", 10, "bold"),
+    padx=14,
+    pady=9,
+    cursor="hand2",
+    command=toggle_theme
+)
+
+theme_button.pack(
+    side="left",
+    padx=(18, 5)
 )
 
 
@@ -1431,6 +1641,7 @@ result_list.config(
     yscrollcommand=result_scrollbar.set
 )
 
+result_list.bind("<Double-Button-1>", lambda event: select_result())
 
 # ---------------------------------------------------------
 # SELECT BUTTON
@@ -1583,6 +1794,20 @@ download_button.grid(
 # PROGRESS
 # =========================================================
 
+progress_bar = ttk.Progressbar(
+    main_frame,
+    orient="horizontal",
+    mode="determinate",
+    maximum=100
+)
+
+progress_bar.grid(
+    row=6,
+    column=0,
+    sticky="ew",
+    pady=(5, 2)
+)
+
 progress_label = tk.Label(
     main_frame,
     text="",
@@ -1616,6 +1841,20 @@ status.grid(
 )
 
 
+# Kept intentionally subtle so it does not compete with download status text.
+copyright_label = tk.Label(
+    window,
+    text="© FAHIM AF",
+    font=("Arial", 7)
+)
+
+copyright_label.grid(
+    row=3,
+    column=0,
+    pady=(0, 8)
+)
+
+
 # =========================================================
 # KEYBOARD SHORTCUT
 # =========================================================
@@ -1624,6 +1863,8 @@ window.bind(
     "<Control-f>",
     lambda event: search_entry.focus_set()
 )
+
+apply_theme()
 
 
 # =========================================================

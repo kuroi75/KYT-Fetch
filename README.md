@@ -1,123 +1,68 @@
-# KuroiYFetch
+# KYT Fetch
 
-> A simple, lightweight desktop application for searching and downloading YouTube media for offline use.
+> A desktop app for searching YouTube, previewing videos, and downloading media as MP4 video or MP3 audio.
 
-## 📌 About
+## About
 
-**KuroiYFetch** is a Python-based desktop application built with **Tkinter** and **yt-dlp**.
+**KYT Fetch** is a Python desktop application built with Tkinter and yt-dlp. It uses background threads for network and download work so the interface can remain responsive.
 
-The project was created as a learning project to practice GUI development, file handling, multithreading, external libraries, and media downloading with Python.
+## Features
 
-## ✨ Features
+- Search YouTube by video/song name and show up to 10 results with channel and duration.
+- Paste a YouTube video or playlist URL into the individual search bar. Playlist links load their videos into the results list so you can preview and choose an individual video.
+- Preview video thumbnails in a consistent 16:9 display area. Hover playback uses FFplay in a separate muted window when FFplay is installed and available on PATH or in the app's `bin` folder.
+- Download audio as MP3 at 192 kbps or video as MP4.
+- Choose video quality: best available, up to 1080p, 720p, or 480p.
+- New users default to video; the last selected audio/video format is remembered.
+- When FFmpeg is unavailable, video downloads use a progressive format that does not require merging separate streams. FFmpeg is recommended for best-quality video merging and required for MP3 extraction.
+- Add items to a queue, remove or clear queued items, import URLs from a text file, and download the queue sequentially.
+- Bulk-download a multiline list of URLs or names. Choose audio or video; audio searches prefix each name with `audio ` before searching.
+- Load and save the bulk list as `songs.txt`.
+- Load a playlist URL in the Bulk Download dialog, review its videos, preview a selected entry, and download all or selected videos in the chosen format.
+- Choose a download folder and view download progress, speed, ETA, and completion or failure status.
+- Light and dark themes, centered dialogs, thumbnail loading with optional Pillow support, and saved preferences for theme, folder, format, and yt-dlp auto-update.
+- Check for or automatically install yt-dlp updates in source installs. PyInstaller builds must be rebuilt to bundle an updated yt-dlp.
 
-- 🔎 Search YouTube videos by name
-- 🔗 Download directly using a YouTube URL
-- 🎵 Download audio as MP3
-- 🎬 Download video as MP4
-- 📦 Bulk download multiple videos
-- 📄 Load video names or URLs from `songs.txt`
-- 📁 Choose a custom download folder
-- 📊 Real-time download progress
-- 🧵 Background downloading using Python threading
-- 🖥️ Resizable Tkinter interface
-- 💾 Save search results to `playlist.txt`
+## Technologies
 
-## 🛠️ Technologies Used
+- Python and Tkinter
+- yt-dlp for YouTube search, metadata, and downloads
+- FFmpeg for stream merging and audio conversion
+- Pillow (optional) for thumbnail display
 
-- **Python** — Main programming language
-- **Tkinter** — Graphical User Interface
-- **yt-dlp** — YouTube media extraction and downloading
-- **FFmpeg** — Audio/video processing and format conversion
-- **Threading** — Background download operations
-
-## 📂 Project Structure
+## Project files
 
 ```text
-KuroiYFetch/
-│
+KYT-Fetch/
 ├── gui.py
-├── youtube.py
+├── yt_engine.py
 ├── requirements.txt
-├── README.md
-├── .gitignore
-│
+├── readme  md.txt
 ├── songs.txt
 └── playlist.txt
-````
-
-## ⚙️ Installation
-
-Follow the steps below to set up **KuroiYFetch** on your computer.
-
-### 1. Install Python
-
-Install Python on your computer if it is not already installed.
-
-During installation on Windows, make sure to enable:
-
-```text
-Add Python to PATH
 ```
 
-Check whether Python is installed:
+## Requirements
 
-```bash
-python --version
-```
+- Python 3.10 or newer
+- Packages listed in `requirements.txt` (`yt-dlp[default]`)
+- FFmpeg recommended for high-quality video merging and required for MP3 extraction
+- FFplay (usually distributed with FFmpeg) for hover video playback
 
-### 2. Download KuroiYFetch
+## Install and run
 
-Clone this repository using Git:
+Install Python and ensure it is available on PATH. From the project folder, run:
 
-```bash
-git clone https://github.com/kuroi75/KuroiYFetch.git
-```
-
-Enter the project folder:
-
-```bash
-cd KuroiYFetch
-```
-
-Alternatively, you can download the repository as a ZIP file from GitHub and extract it.
-
-### 3. Install Python Dependencies
-
-Open **CMD** or a terminal inside the KuroiYFetch folder and run:
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Install FFmpeg
-
-KuroiYFetch requires **FFmpeg** for audio/video processing and merging.
-
-FFmpeg is an external program and is **not installed through `requirements.txt`**.
-
-After installing FFmpeg, verify the installation:
-
-```bash
-ffmpeg -version
-```
-
-If the terminal displays FFmpeg version information, FFmpeg is installed correctly.
-
-### 5. Run KuroiYFetch
-
-Run:
-
-```bash
+```powershell
+python -m pip install -r requirements.txt
 python gui.py
 ```
 
-The KuroiYFetch GUI should now open.
+FFmpeg can be placed in a `bin` folder beside the app or installed on PATH. On Windows, the executable names are normally `ffmpeg.exe` and `ffplay.exe`.
 
-## 📦 Bulk Download
+## Bulk list format
 
-KuroiYFetch supports downloading multiple videos or audio files using `songs.txt`.
-
-Add one video name or YouTube URL per line:
+Use one video/song name or YouTube URL per line. Names are resolved using the first YouTube search result; selecting audio mode adds the `audio ` search prefix.
 
 ```text
 Avicii - Wake Me Up
@@ -125,61 +70,14 @@ Imagine Dragons - Demons
 https://www.youtube.com/watch?v=example
 ```
 
-Then open KuroiYFetch and switch to **Bulk Download** mode.
+## Settings and saved data
 
-## 🎵 Download Modes
+Preferences are stored in the user's application data folder under `KYT Fetch`. Existing preferences and `songs.txt` from the former `KuroiYFetch` folder can still be read after the rename.
 
-### Individual Download
+## Copyright and responsible use
 
-Enter either:
-
-* A YouTube video URL
-* A song/video name
-
-KuroiYFetch will search YouTube when a name is provided and allow you to select the desired result.
-
-### Bulk Download
-
-Use `songs.txt` to provide multiple video names or YouTube URLs.
-
-KuroiYFetch will process the list automatically.
-
-## ⚠️ Copyright & Legal Notice
-
-**KuroiYFetch is intended for educational and personal use.**
-
-This software is provided as a tool for learning about Python, GUI development, file handling, multithreading, external libraries, and media processing.
-
-Users are solely responsible for ensuring that their use of this software complies with:
-
-* Applicable copyright laws
-* YouTube's Terms of Service
-* The rights of content creators and copyright holders
-
-**Do not use KuroiYFetch to download, reproduce, distribute, or otherwise use copyrighted material without the appropriate rights or permission.**
-
-The developer does **not** encourage, promote, or endorse copyright infringement.
-
-Downloading or using certain content may be restricted by copyright law, YouTube's Terms of Service, or other applicable regulations.
-
-**Only download content that you have the legal right or permission to download.**
-
-## 🎓 Educational Purpose
-
-KuroiYFetch was developed as a **CSE learning project** to explore:
-
-* Python programming
-* Tkinter GUI development
-* Multithreading
-* File handling
-* External Python libraries
-* FFmpeg integration
-* Error handling
-* Project organization
-* Software documentation
+Use KYT Fetch only for content you have the legal right or permission to download. Users are responsible for complying with applicable copyright laws, YouTube's Terms of Service, and creators' rights. The project is an educational learning project and does not encourage copyright infringement.
 
 ---
 
-**Made with Python 🐍 by Kuroi**
-
-````
+Made with Python by Kuroi.

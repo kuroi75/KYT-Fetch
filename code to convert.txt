@@ -1,0 +1,2 @@
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --windowed --icon=logo.ico gui.py

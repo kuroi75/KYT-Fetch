@@ -1,124 +1,125 @@
+
+import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from io import BytesIO
 from pathlib import Path
-import json
+from tkinter import filedialog, messagebox, ttk
+from urllib.request import urlopen
+
 from yt_dlp import YoutubeDL
+from yt_dlp.version import __version__ as YTDLP_VERSION
 
-if getattr(sys, "frozen", False):
-    BASE_DIR = sys._MEIPASS
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+try:
+    from PIL import Image, ImageOps, ImageTk
+except ImportError:
+    Image = ImageOps = ImageTk = None
 
+
+# =========================================================
+# GLOBAL CONSTANTS
+# =========================================================
+
+BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 FFMPEG_DIR = os.path.join(BASE_DIR, "bin")
-LOGO_FILE = os.path.join(BASE_DIR, "KuroiYFetch logo.ico")
-
-
-def search_song(song_name):
-    ydl_opts = {
-        "quiet": True,
-        "extract_flat": True,
-    }
-    with YoutubeDL(ydl_opts) as ydl:
-        result = ydl.extract_info(f"ytsearch5:{song_name}", download=False)
-        if result and "entries" in result:
-            return result["entries"]
-    return []
-
-
-def download_video(url, save_path, mode, progress_callback=None):
-    if mode == "audio":
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "outtmpl": f"{save_path}/%(title)s.%(ext)s",
-            "noplaylist": True,
-            "ffmpeg_location": FFMPEG_DIR,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
-        }
-    else:
-        ydl_opts = {
-            "format": "bestvideo+bestaudio/best",
-            "outtmpl": f"{save_path}/%(title)s.%(ext)s",
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "ffmpeg_location": FFMPEG_DIR,
-        }
-
-    if progress_callback:
-        ydl_opts["progress_hooks"] = [progress_callback]
-
-    with YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+ICON_FILE = os.path.join(BASE_DIR, "logo.ico")
+APP_DATA_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "KYT Fetch"
+SETTINGS_FILE = APP_DATA_DIR / "settings.json"
+LEGACY_SETTINGS_FILE = Path(os.getenv("APPDATA", str(Path.home()))) / "KuroiYFetch" / "settings.json"
+SONGS_FILE = SETTINGS_FILE.parent / "songs.txt"
+LEGACY_SONGS_FILE = LEGACY_SETTINGS_FILE.parent / "songs.txt"
+PLACEHOLDER = "Search YouTube or paste a link..."
+QUALITY_FORMATS = {
+    "Best available": "bestvideo+bestaudio/best",
+    "Up to 1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+    "Up to 720p": "bestvideo[height<=720]+bestaudio/best[height<=720]",
+    "Up to 480p": "bestvideo[height<=480]+bestaudio/best[height<=480]",
+}
 
 # =========================================================
 # GLOBAL VARIABLES
 # =========================================================
 
-current_results = []
+results = []
 selected_url = None
-
-current_mode = "individual"
+selected_title = None
+selected_is_playlist = False
+queue = []
 is_downloading = False
-progress_bar = None
-
-SEARCH_PLACEHOLDER = "Search here or paste link..."
-SETTINGS_FILE = Path(os.getenv("APPDATA", str(Path.home()))) / "KuroiYFetch" / "settings.json"
-
-
-def load_theme():
-    """Return the user's saved theme, or light mode the first time."""
-    try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
-            return json.load(file).get("theme", "light")
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return "light"
+thumbnail_image = None
+accent_buttons = []
+preview_request_id = 0
+preview_player = None
 
 
-def save_theme(theme_name):
-    """Save the selected theme without interrupting the app if saving fails."""
+# =========================================================
+# SETTINGS
+# =========================================================
+
+def load_settings():
+    # Read settings from the old app folder once so renaming keeps preferences.
+    for path in (SETTINGS_FILE, LEGACY_SETTINGS_FILE):
+        try:
+            with path.open(encoding="utf-8") as file:
+                return json.load(file)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return {}
+
+
+def save_settings():
     try:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as file:
-            json.dump({"theme": theme_name}, file)
+        settings.update({"theme": theme_var.get(), "folder": folder_var.get(), "format": format_var.get(), "auto_update_ytdlp": auto_update_var.get()})
+        with SETTINGS_FILE.open("w", encoding="utf-8") as file:
+            json.dump(settings, file, indent=2)
     except OSError:
         pass
+
+
+def center_popup(popup):
+    """Place a dialog in the center of the current display after sizing it."""
+    popup.update_idletasks()
+    width = popup.winfo_width()
+    height = popup.winfo_height()
+    x = max(0, (popup.winfo_screenwidth() - width) // 2)
+    y = max(0, (popup.winfo_screenheight() - height) // 2)
+    popup.geometry(f"{width}x{height}+{x}+{y}")
 
 
 # =========================================================
 # WINDOW
 # =========================================================
 
+settings = load_settings()
 window = tk.Tk()
-
-window.title("🎵 KuroiYFetch YouTube Downloader")
-window.geometry("950x720")
-window.minsize(750, 600)
-
+window.title("KYT Fetch — YouTube Downloader")
+window.geometry("1180x820")
+window.minsize(980, 700)
+window.columnconfigure(0, weight=1)
+window.rowconfigure(3, weight=1)
 try:
-    window.iconbitmap(LOGO_FILE)
+    # Put logo.ico beside gui.py (and include it in PyInstaller).
+    window.iconbitmap(ICON_FILE)
 except tk.TclError:
     pass
-
-window.columnconfigure(0, weight=1)
-window.rowconfigure(2, weight=1)
-
 
 # =========================================================
 # VARIABLES
 # =========================================================
 
-default_downloads = str(Path.home() / "Downloads")
-folder_var = tk.StringVar(value=default_downloads)
-download_mode = tk.StringVar(value="Audio (MP3)")
-theme_var = tk.StringVar(value=load_theme())
+folder_var = tk.StringVar(value=settings.get("folder", str(Path.home() / "Downloads")))
+# New users start with video; returning users keep the last chosen format.
+format_var = tk.StringVar(value=settings.get("format", "Video (MP4)"))
+quality_var = tk.StringVar(value="Best available")
+playlist_var = tk.BooleanVar(value=False)
+theme_var = tk.StringVar(value=settings.get("theme", "light"))
+auto_update_var = tk.BooleanVar(value=settings.get("auto_update_ytdlp", True))
+format_var.trace_add("write", lambda *_: save_settings())
 
 
 # =========================================================
@@ -126,1749 +127,900 @@ theme_var = tk.StringVar(value=load_theme())
 # =========================================================
 
 def is_youtube_url(text):
-    text = text.lower()
-
-    return (
-        text.startswith("http://")
-        or text.startswith("https://")
-    ) and (
-        "youtube.com" in text
-        or "youtu.be" in text
-    )
+    text = text.lower().strip()
+    return text.startswith(("http://", "https://")) and ("youtube.com" in text or "youtu.be" in text)
 
 
-def get_search_text():
-
-    text = search_entry.get().strip()
-
-    if text == SEARCH_PLACEHOLDER:
-        return ""
-
-    return text
+def get_video_format():
+    return QUALITY_FORMATS[quality_var.get()]
 
 
-# =========================================================
-# THEME
-# =========================================================
+def ydl_options(progress_hook=None, logger=None):
+    folder = Path(folder_var.get()).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    options = {
+        "outtmpl": str(folder / "%(title)s.%(ext)s"),
+        "restrictfilenames": True,
+        # Playlist links from the search bar enable this before download.
+        "noplaylist": not playlist_var.get(),
+        "progress_hooks": [progress_hook] if progress_hook else [],
+    }
+    if logger is not None:
+        options["logger"] = logger
+    # Only direct yt-dlp to the bundled FFmpeg directory when it really exists.
+    bundled_ffmpeg = os.path.join(FFMPEG_DIR, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    has_ffmpeg = os.path.isfile(bundled_ffmpeg) or bool(shutil.which("ffmpeg"))
+    if os.path.isdir(FFMPEG_DIR) and os.path.isfile(bundled_ffmpeg):
+        options["ffmpeg_location"] = FFMPEG_DIR
+    if format_var.get() == "Audio (MP3)":
+        options.update({
+            "format": "bestaudio/best",
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+        })
+    else:
+        if has_ffmpeg:
+            options.update({"format": get_video_format(), "merge_output_format": "mp4"})
+        else:
+            # Without FFmpeg, select a progressive MP4 that already contains
+            # audio and video so yt-dlp does not need to merge separate streams.
+            height = {"Best available": "", "Up to 1080p": "[height<=1080]", "Up to 720p": "[height<=720]", "Up to 480p": "[height<=480]"}[quality_var.get()]
+            options["format"] = f"best[ext=mp4]{height}/best{height}/best"
+    return options
+
+
+def set_status(text):
+    status_var.set(text)
+
+
+def show_thumbnail(url, title="", request_id=None):
+    """Load an optional preview without freezing Tk's event loop."""
+    global thumbnail_image, preview_request_id
+    if request_id is None:
+        preview_request_id += 1
+        request_id = preview_request_id
+    elif request_id != preview_request_id:
+        # A newer result was selected while metadata was loading.
+        return
+    preview_title.config(text=title or "No preview selected")
+    thumbnail_label.config(image="", text="Loading thumbnail…")
+    if not url:
+        thumbnail_label.config(text="Thumbnail unavailable")
+        return
+    if Image is None:
+        thumbnail_label.config(text="Install Pillow to show thumbnails")
+        return
+
+    def worker():
+        try:
+            with urlopen(url, timeout=12) as response:
+                image = Image.open(BytesIO(response.read()))
+            # Fit to a 16:9 preview card: no stretched, tiny, or ultra-wide art.
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            image = ImageOps.fit(image.convert("RGB"), (320, 180), method=resampling)
+            photo = ImageTk.PhotoImage(image)
+            window.after(0, lambda: finish(photo, request_id))
+        except Exception:
+            window.after(0, lambda: thumbnail_label.config(image="", text="Thumbnail unavailable") if request_id == preview_request_id else None)
+
+    def finish(photo, completed_request_id):
+        global thumbnail_image
+        if completed_request_id != preview_request_id:
+            return
+        thumbnail_image = photo  # retain reference; Tk otherwise removes it
+        thumbnail_label.config(image=photo, text="")
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def load_preview(url, fallback_title):
+    """Fetch complete metadata, since flat search results may omit thumbnails."""
+    global preview_request_id
+    preview_request_id += 1
+    request_id = preview_request_id
+    preview_title.config(text=fallback_title)
+    thumbnail_label.config(image="", text="Loading preview…")
+
+    def worker():
+        try:
+            with YoutubeDL({"quiet": True, "skip_download": True, "noplaylist": True}) as ydl:
+                info = ydl.extract_info(url, download=False)
+            title = info.get("title", fallback_title)
+            image_url = info.get("thumbnail") or ((info.get("thumbnails") or [{}])[-1].get("url"))
+            window.after(0, lambda: show_thumbnail(image_url, title, request_id))
+        except Exception:
+            window.after(0, lambda: show_thumbnail(None, fallback_title, request_id))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def stop_hover_preview(_event=None):
+    """Stop a hover video preview when the pointer leaves its thumbnail."""
+    global preview_player
+    if preview_player and preview_player.poll() is None:
+        preview_player.terminate()
+    preview_player = None
+
+
+def play_hover_preview(url):
+    """Use ffplay, when available, to play a muted hover preview in its own window."""
+    global preview_player
+    ffplay = shutil.which("ffplay") or os.path.join(FFMPEG_DIR, "ffplay.exe")
+    if not os.path.exists(ffplay):
+        set_status("Hover video preview needs ffplay. Install FFmpeg with ffplay to enable it.")
+        return
+    stop_hover_preview()
+    def worker():
+        try:
+            with YoutubeDL({"quiet": True, "format": "best[height<=480]/best"}) as ydl:
+                info = ydl.extract_info(url, download=False)
+            stream_url = info.get("url")
+            if stream_url:
+                def launch():
+                    global preview_player
+                    preview_player = subprocess.Popen([ffplay, "-autoexit", "-loglevel", "error", "-an", stream_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    # Surface launch failures instead of silently swallowing them.
+                    window.after(1200, lambda: set_status("Live preview is playing in the FFplay window." if preview_player and preview_player.poll() is None else "FFplay could not play this preview. Check that FFmpeg/ffplay is installed and on PATH."))
+                window.after(0, launch)
+            else:
+                window.after(0, lambda: set_status("No playable preview stream was found for this video."))
+        except Exception as error:
+            window.after(0, lambda: set_status(f"Could not start live preview: {error}"))
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def draw_theme_switch(colors, dark):
+    """A small light/dark pill switch inspired by the supplied reference."""
+    theme_button.delete("all")
+    theme_button.config(bg=colors["bg"])
+    track = colors["surface"] if dark else "#dbeafe"
+    theme_button.create_oval(2, 2, 24, 24, fill=track, outline=track)
+    theme_button.create_rectangle(13, 2, 47, 24, fill=track, outline=track)
+    theme_button.create_oval(36, 2, 58, 24, fill=track, outline=track)
+    x = 47 if dark else 13
+    theme_button.create_oval(x - 8, 5, x + 8, 21, fill=colors["accent"], outline="")
+    theme_button.create_text(x, 13, text="☾" if dark else "☀", fill="#ffffff", font=("Arial", 9, "bold"))
+
 
 def apply_theme():
-    """Paint normal Tk widgets using the selected light or dark palette."""
-
-    dark_mode = theme_var.get() == "dark"
-
-    if dark_mode:
-        colors = {
-            "background": "#111827",
-            "surface": "#1f2937",
-            "input": "#0f172a",
-            "text": "#f9fafb",
-            "accent": "#2563eb",
-            "selection": "#1d4ed8",
-        }
-        theme_button.config(text="☀ LIGHT MODE")
-    else:
-        colors = {
-            "background": "#f3f4f6",
-            "surface": "#ffffff",
-            "input": "#ffffff",
-            "text": "#111827",
-            "accent": "#2563eb",
-            "selection": "#bfdbfe",
-        }
-        theme_button.config(text="🌙 DARK MODE")
-
-    # ttk widgets (Combobox, Scrollbar, Progressbar) use a Style instead of
-    # the usual bg/fg options used by normal Tk widgets.
+    dark = theme_var.get() == "dark"
+    # A small blue accent and soft neutral surfaces keep the interface modern
+    # without turning it into a busy collection of colors.
+    # Deep ink surfaces and a restrained electric-blue accent keep controls clear
+    # while giving the desktop app a cleaner, current visual hierarchy.
+    colors = ({"bg": "#0b1120", "surface": "#172238", "input": "#0d1729", "text": "#f1f5f9", "muted": "#a9b8cc", "accent": "#6366f1", "accent_active": "#4f46e5", "select": "#3730a3"}
+              if dark else {"bg": "#f1f5f9", "surface": "#ffffff", "input": "#ffffff", "text": "#172033", "muted": "#64748b", "accent": "#4f46e5", "accent_active": "#4338ca", "select": "#c7d2fe"})
     style = ttk.Style(window)
     style.theme_use("clam")
-    style.configure(
-        "TCombobox",
-        fieldbackground=colors["input"],
-        background=colors["surface"],
-        foreground=colors["text"],
-    )
-    style.map(
-        "TCombobox",
-        fieldbackground=[("readonly", colors["input"])],
-        foreground=[("readonly", colors["text"])],
-    )
-    style.configure(
-        "Horizontal.TProgressbar",
-        background=colors["accent"],
-        troughcolor=colors["input"],
-    )
+    style.configure("TCombobox", fieldbackground=colors["input"], background=colors["surface"], foreground=colors["text"])
+    style.map("TCombobox", fieldbackground=[("readonly", colors["input"])], foreground=[("readonly", colors["text"])])
+    style.configure("Horizontal.TProgressbar", background=colors["accent"], troughcolor=colors["input"])
+    style.configure("TNotebook", background=colors["bg"], borderwidth=0)
+    style.configure("TNotebook.Tab", background=colors["surface"], foreground=colors["muted"], padding=(14, 8), font=("Arial", 9, "bold"))
+    style.map("TNotebook.Tab", background=[("selected", colors["accent"])], foreground=[("selected", "#ffffff")])
+    style.configure("TCombobox", padding=5)
+    style.configure("TLabel", background=colors["bg"], foreground=colors["text"])
+    window.config(bg=colors["bg"])
 
-    window.config(bg=colors["background"])
-
-    def paint_children(parent):
-        """Walk through every widget so frames inside frames are themed too."""
+    def paint(parent):
         for widget in parent.winfo_children():
             if isinstance(widget, ttk.Widget):
-                paint_children(widget)
+                paint(widget)
                 continue
-            elif isinstance(widget, (tk.Toplevel, tk.Frame, tk.LabelFrame)):
-                widget.config(bg=colors["background"])
-                if isinstance(widget, tk.LabelFrame):
-                    widget.config(fg=colors["text"])
-            elif isinstance(widget, tk.Label):
-                widget.config(bg=colors["background"], fg=colors["text"])
+            if isinstance(widget, (tk.Frame, tk.Toplevel, tk.LabelFrame)):
+                widget.config(bg=colors["bg"])
+                if isinstance(widget, tk.LabelFrame): widget.config(fg=colors["text"])
+            elif isinstance(widget, (tk.Label, tk.Checkbutton)):
+                widget.config(bg=colors["bg"], fg=colors["text"], activebackground=colors["bg"], activeforeground=colors["text"])
+                if isinstance(widget, tk.Checkbutton):
+                    # Tk uses the checkbutton foreground for the tick; give it
+                    # a dark-mode surface so the white tick stands out. Light
+                    # mode retains the existing pale checkbox square.
+                    widget.config(selectcolor=colors["surface"] if dark else "#e2e8f0")
             elif isinstance(widget, tk.Button):
-                widget.config(
-                    bg=colors["surface"],
-                    fg=colors["text"],
-                    activebackground=colors["accent"],
-                    activeforeground="#ffffff",
-                )
-
+                widget.config(bg=colors["surface"], fg=colors["text"], activebackground=colors["accent"], activeforeground="#ffffff", relief="flat", bd=0, padx=10, pady=6, cursor="hand2")
             elif isinstance(widget, (tk.Entry, tk.Text)):
-                widget.config(
-                    bg=colors["input"],
-                    fg=colors["text"],
-                    insertbackground=colors["text"],
-                    selectbackground=colors["selection"],
-                    selectforeground=colors["text"],
-                )
+                # Entry and Text widgets both support a configurable caret.
+                widget.config(bg=colors["input"], fg=colors["text"], insertbackground=colors["text"], insertwidth=2, selectbackground=colors["select"], selectforeground="#ffffff", highlightthickness=1, highlightbackground=colors["surface"], highlightcolor=colors["accent"], relief="flat", bd=0)
             elif isinstance(widget, tk.Listbox):
-                widget.config(
-                    bg=colors["input"],
-                    fg=colors["text"],
-                    selectbackground=colors["selection"],
-                    selectforeground=colors["text"],
-                )
-            elif isinstance(widget, tk.Canvas):
-                widget.config(bg=colors["background"])
-
-            paint_children(widget)
-
-    paint_children(window)
+                # Listboxes share the palette but do not have an insertion caret option.
+                widget.config(bg=colors["input"], fg=colors["text"], selectbackground=colors["select"], selectforeground="#ffffff", highlightthickness=1, highlightbackground=colors["surface"], highlightcolor=colors["accent"], relief="flat", bd=0)
+            paint(widget)
+    paint(window)
+    draw_theme_switch(colors, dark)
+    menu_button.config(bg=colors["surface"], fg=colors["text"], activebackground=colors["accent"], activeforeground="#ffffff")
+    app_menu.config(bg=colors["surface"], fg=colors["text"], activebackground=colors["accent"], activeforeground="#ffffff")
+    for button in accent_buttons:
+        if button.winfo_exists():
+            button.config(bg=colors["accent"], fg="#ffffff", activebackground=colors["accent_active"], activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2")
 
 
 def toggle_theme():
-    """Switch themes, repaint the interface, and remember the choice."""
     theme_var.set("light" if theme_var.get() == "dark" else "dark")
     apply_theme()
-    save_theme(theme_var.get())
+    save_settings()
 
 
-# =========================================================
-# PLACEHOLDER
-# =========================================================
-
-def clear_placeholder(event=None):
-
-    if search_entry.get() == SEARCH_PLACEHOLDER:
+def clear_placeholder(_=None):
+    if search_entry.get() == PLACEHOLDER:
         search_entry.delete(0, tk.END)
-        search_entry.config(fg="black")
+        # The old version always used black here, even in dark mode.
+        search_entry.config(fg="#f8fafc" if theme_var.get() == "dark" else "#0f172a")
 
 
-def restore_placeholder(event=None):
-
+def restore_placeholder(_=None):
     if not search_entry.get().strip():
-        search_entry.insert(0, SEARCH_PLACEHOLDER)
+        search_entry.insert(0, PLACEHOLDER)
         search_entry.config(fg="gray")
 
 
-# =========================================================
-# MODE SWITCHING
-# =========================================================
-
-def switch_individual_mode():
-
-    global current_mode
-
-    current_mode = "individual"
-
-    individual_button.config(
-        relief="sunken"
-    )
-
-    bulk_button.config(
-        relief="raised"
-    )
-
-    status.config(
-        text="👤 Individual Download mode"
-    )
-
-    search_entry.focus_set()
-
-
-def switch_bulk_mode():
-
-    global current_mode
-
-    current_mode = "bulk"
-
-    individual_button.config(
-        relief="raised"
-    )
-
-    bulk_button.config(
-        relief="sunken"
-    )
-
-    status.config(
-        text="📦 Bulk Download mode"
-    )
-
-    open_bulk_popup()
-
-
-# =========================================================
-# SEARCH
-# =========================================================
-
-def search_from_bar():
-
-    global current_results
-    global selected_url
-
-    query = get_search_text()
-
-    if not query:
-
-        status.config(
-            text="⚠ Please enter a song/video name or paste a YouTube link."
-        )
-
+def search():
+    global results, selected_url, selected_title, selected_is_playlist
+    query = search_entry.get().strip()
+    if not query or query == PLACEHOLDER:
+        set_status("Enter a search term or a YouTube link.")
         return
-
-    if current_mode != "individual":
-
-        open_bulk_popup()
-        return
-
-    selected_url = None
-
-    search_button.config(
-        state="disabled"
-    )
-
-    status.config(
-        text="🔎 Searching..."
-    )
-
-    # -----------------------------------------------------
-    # Clear old results
-    # -----------------------------------------------------
-
-    result_list.delete(
-        0,
-        tk.END
-    )
+    search_button.config(state="disabled")
+    result_list.delete(0, tk.END)
+    selected_url = selected_title = None
+    selected_is_playlist = False
+    set_status("Searching…")
 
     def worker():
-
-        global current_results
-        global selected_url
-
+        global results, selected_url, selected_title, selected_is_playlist
         try:
-
-            # -------------------------------------------------
-            # DIRECT YOUTUBE LINK
-            # -------------------------------------------------
-
             if is_youtube_url(query):
-
-                current_results = []
+                is_playlist_link = "list=" in query.lower()
+                # Flat playlist extraction reliably returns one selectable row
+                # per video without fetching every video's full metadata first.
+                link_options = {"quiet": True, "skip_download": True, "noplaylist": False}
+                if is_playlist_link:
+                    link_options["extract_flat"] = "in_playlist"
+                with YoutubeDL(link_options) as ydl:
+                    info = ydl.extract_info(query, download=False)
+                first_video = next((entry for entry in (info.get("entries") or []) if entry), {})
+                is_playlist = (info.get("_type") == "playlist" or bool(info.get("playlist_count"))
+                               or "list=" in query.lower())
+                title = info.get("title", "Selected link")
+                if is_playlist:
+                    # Show playlist entries in the individual results list so
+                    # users can preview and choose specific videos to download.
+                    results = [entry for entry in (info.get("entries") or []) if entry]
+                    selected_url = selected_title = None
+                    selected_is_playlist = False
+                    if not results:
+                        window.after(0, lambda: set_status("No accessible videos were found in this playlist. Check the link or playlist permissions."))
+                        return
+                    window.after(0, render_results)
+                    window.after(0, lambda count=len(results), name=title: set_status(f"Playlist: {name} — loaded {count} videos. Select a video to preview or download."))
+                    window.after(0, lambda: playlist_var.set(False))
+                    return
                 selected_url = query
-
-                window.after(
-                    0,
-                    lambda: direct_link_ready(query)
-                )
-
+                selected_is_playlist = False
+                selected_title = title
+                image_url = (info.get("thumbnail") or ((info.get("thumbnails") or [{}])[-1].get("url"))
+                             or first_video.get("thumbnail") or ((first_video.get("thumbnails") or [{}])[-1].get("url")))
+                ready_text = "Link ready."
+                window.after(0, lambda image=image_url, name=selected_title: show_thumbnail(image, name))
+                window.after(0, lambda text=ready_text: set_status(text))
                 return
-
-            # -------------------------------------------------
-            # SEARCH BY NAME
-            # -------------------------------------------------
-
-            results = search_song(query)
-
-            current_results = results
-            selected_url = None
-
-            window.after(
-                0,
-                lambda r=results: display_results(r)
-            )
-
+            with YoutubeDL({"quiet": True, "extract_flat": True}) as ydl:
+                data = ydl.extract_info(f"ytsearch10:{query}", download=False)
+            results = data.get("entries", []) if data else []
+            window.after(0, render_results)
         except Exception as error:
-
-            window.after(
-                0,
-                lambda err=str(error): search_error(err)
-            )
-
+            window.after(0, lambda: set_status(f"Search failed: {error}"))
         finally:
-
-            window.after(
-                0,
-                lambda: search_button.config(
-                    state="normal"
-                )
-            )
-
-    threading.Thread(
-        target=worker,
-        daemon=True
-    ).start()
+            window.after(0, lambda: search_button.config(state="normal"))
+    threading.Thread(target=worker, daemon=True).start()
 
 
-# =========================================================
-# DIRECT LINK
-# =========================================================
-
-def direct_link_ready(url):
-
-    result_list.delete(
-        0,
-        tk.END
-    )
-
-    status.config(
-        text="🔗 YouTube link ready!\n"
-             "Choose MP3/MP4 and press DOWNLOAD."
-    )
-
-
-# =========================================================
-# DISPLAY SEARCH RESULTS
-# =========================================================
-
-def display_results(results):
-
-    result_list.delete(
-        0,
-        tk.END
-    )
-
-    if not results:
-
-        status.config(
-            text="❌ No results found."
-        )
-
-        return
-
+def render_results():
+    result_list.delete(0, tk.END)
     for video in results:
-
-        title = video.get(
-            "title",
-            "Unknown title"
-        )
-
-        channel = video.get(
-            "channel"
-        ) or video.get(
-            "uploader",
-            "Unknown channel"
-        )
-
-        duration = video.get(
-            "duration"
-        )
-
-        if duration:
-
-            minutes = int(duration) // 60
-            seconds = int(duration) % 60
-
-            duration_text = (
-                f"{minutes}:{seconds:02d}"
-            )
-
-        else:
-
-            duration_text = ""
-
-        display_text = title
-
-        if channel:
-
-            display_text += (
-                f"  |  {channel}"
-            )
-
-        if duration_text:
-
-            display_text += (
-                f"  |  {duration_text}"
-            )
-
-        result_list.insert(
-            tk.END,
-            display_text
-        )
-
-    status.config(
-        text=f"✅ Found {len(results)} results. "
-             f"Select one and press SELECT RESULT."
-    )
+        duration = video.get("duration") or 0
+        time_text = f"{int(duration)//60}:{int(duration)%60:02d}" if duration else ""
+        result_list.insert(tk.END, f"{video.get('title', 'Unknown')}  |  {video.get('channel') or video.get('uploader', 'Unknown')}  |  {time_text}")
+    set_status(f"Found {len(results)} results. Select one to preview and queue.")
 
 
-# =========================================================
-# SEARCH ERROR
-# =========================================================
-
-def search_error(error):
-
-    status.config(
-        text=f"❌ Search failed:\n{error}"
-    )
-
-
-# =========================================================
-# SELECT RESULT
-# =========================================================
-
-def select_result():
-
-    global selected_url
-
-    selected = result_list.curselection()
-
-    if not selected:
-
-        status.config(
-            text="⚠ Please select a result first."
-        )
-
+def select_result(_=None):
+    global selected_url, selected_title, selected_is_playlist
+    selection = result_list.curselection()
+    if not selection:
+        set_status("Select a search result first.")
         return
-
-    index = selected[0]
-
-    video = current_results[index]
-
+    video = results[selection[0]]
     video_id = video.get("id")
-
     if not video_id:
-
-        status.config(
-            text="❌ Could not get video ID."
-        )
-
+        set_status("This result has no usable video ID.")
         return
-
-    selected_url = (
-        f"https://youtube.com/watch?v={video_id}"
-    )
-
-    title = video.get(
-        "title",
-        "Unknown"
-    )
-
-    channel = video.get(
-        "channel"
-    ) or video.get(
-        "uploader",
-        "Unknown"
-    )
-
-    status.config(
-        text=f"✅ Selected:\n"
-             f"🎵 {title}\n"
-             f"👤 {channel}"
-    )
+    selected_url = f"https://youtube.com/watch?v={video_id}"
+    selected_title = video.get("title", "Selected video")
+    selected_is_playlist = False
+    # Clicking any result now retrieves complete metadata and a correctly sized preview.
+    load_preview(selected_url, selected_title)
+    set_status(f"Selected: {selected_title}")
 
 
-# =========================================================
-# FOLDER
-# =========================================================
-
-def choose_folder():
-
-    folder = filedialog.askdirectory()
-
-    if folder:
-
-        folder_var.set(folder)
-
-        status.config(
-            text=f"📁 Save folder selected."
-        )
-
-
-# =========================================================
-# DOWNLOAD MODE
-# =========================================================
-
-def get_download_mode():
-
-    if download_mode.get() == "Audio (MP3)":
-
-        return "audio"
-
-    return "video"
-
-
-# =========================================================
-# DOWNLOAD PROGRESS
-# =========================================================
-
-def update_progress(data):
-
-    try:
-
-        if data["status"] == "downloading":
-            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
-            downloaded = data.get("downloaded_bytes", 0)
-            if total > 0:
-                percent_num = (downloaded / total) * 100
-
-                window.after(0, lambda p=percent_num: progress_bar.config(value=p))
-            percent = data.get(
-                "_percent_str",
-                "0%"
-            )
-
-            speed = data.get(
-                "_speed_str",
-                "Unknown"
-            )
-
-            eta = data.get(
-                "_eta_str",
-                "?"
-            )
-
-            window.after(
-                0,
-                lambda p=percent, s=speed, e=eta:
-                progress_label.config(
-                    text=f"⬇ {p} | {s} | ETA: {e}"
-                )
-            )
-
-        elif data["status"] == "finished":
-
-            window.after(
-                0,
-                lambda: (
-                    progress_bar.config(value=100),
-                    progress_label.config(text="🔄 Processing file...")
-                )
-            )
-
-    except Exception:
-        pass
-
-
-# =========================================================
-# DOWNLOAD CURRENT VIDEO
-# =========================================================
-
-def download_current():
-
-    global is_downloading
-
-    if is_downloading:
-
-        return
-
+def add_selected_to_queue():
     if not selected_url:
-
-        status.config(
-            text="⚠ Search for a video, select a result, "
-                 "or paste a YouTube link first."
-        )
-
+        set_status("Select a result or paste a link first.")
         return
-
-    folder = folder_var.get().strip()
-
-    if not folder:
-
-        status.config(
-            text="⚠ Please choose a save folder first."
-        )
-
+    if selected_url in [item[0] for item in queue]:
+        set_status("That item is already in the queue.")
         return
-
-    mode = get_download_mode()
-
-    is_downloading = True
-
-    download_button.config(
-        state="disabled"
-    )
-
-    individual_button.config(
-        state="disabled"
-    )
-
-    bulk_button.config(
-        state="disabled"
-    )
-
-    search_button.config(
-        state="disabled"
-    )
-
-    progress_label.config(
-        text="⏳ Preparing download..."
-    )
-
-    progress_bar.config(value=0)
-
-    status.config(
-        text="⬇ Starting download..."
-    )
-
-    url = selected_url
-
-    def worker():
-
-        try:
-
-            download_video(
-                url,
-                folder,
-                mode,
-                update_progress
-            )
-
-            window.after(
-                0,
-                download_finished
-            )
-
-        except Exception as error:
-
-            window.after(
-                0,
-                lambda err=str(error):
-                download_error(err)
-            )
-
-    threading.Thread(
-        target=worker,
-        daemon=True
-    ).start()
+    queue.append((selected_url, selected_title or selected_url))
+    refresh_queue()
+    set_status(f"Added to queue: {selected_title or selected_url}")
 
 
-# =========================================================
-# DOWNLOAD FINISHED
-# =========================================================
-
-def download_finished():
-
-    global is_downloading
-
-    is_downloading = False
-
-    download_button.config(
-        state="normal"
-    )
-
-    individual_button.config(
-        state="normal"
-    )
-
-    bulk_button.config(
-        state="normal"
-    )
-
-    search_button.config(
-        state="normal"
-    )
-
-    progress_label.config(
-        text="🎉 File saved successfully!"
-    )
-
-    status.config(
-        text="✅ Download completed!"
-    )
+def refresh_queue():
+    queue_list.delete(0, tk.END)
+    for number, (_, title) in enumerate(queue, 1):
+        queue_list.insert(tk.END, f"{number}. {title}")
+    queue_count.config(text=f"{len(queue)} item{'s' if len(queue) != 1 else ''} queued")
 
 
-# =========================================================
-# DOWNLOAD ERROR
-# =========================================================
-
-def download_error(error):
-
-    global is_downloading
-
-    is_downloading = False
-
-    download_button.config(
-        state="normal"
-    )
-
-    individual_button.config(
-        state="normal"
-    )
-
-    bulk_button.config(
-        state="normal"
-    )
-
-    search_button.config(
-        state="normal"
-    )
-
-    status.config(
-        text=f"❌ Download failed:\n{error}"
-    )
+def remove_from_queue():
+    chosen = queue_list.curselection()
+    if chosen:
+        queue.pop(chosen[0])
+        refresh_queue()
 
 
-# =========================================================
-# LOAD songs.txt
-# =========================================================
+def clear_queue():
+    queue.clear()
+    refresh_queue()
 
-def load_songs_file():
 
+def import_queue():
+    path = filedialog.askopenfilename(title="Import queue", filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+    if not path:
+        return
     try:
-
-        with open(
-            "songs.txt",
-            "r",
-            encoding="utf-8"
-        ) as file:
-
-            return [
-                line.strip()
-                for line in file
-                if line.strip()
-            ]
-
-    except FileNotFoundError:
-
-        return []
+        with open(path, encoding="utf-8") as file:
+            entries = [line.strip() for line in file if line.strip()]
+        queue.extend((entry, entry) for entry in entries if entry not in [url for url, _ in queue])
+        refresh_queue()
+        set_status(f"Imported {len(entries)} queue items.")
+    except OSError as error:
+        set_status(f"Could not import queue: {error}")
 
 
-# =========================================================
-# BULK DOWNLOAD POPUP
-# =========================================================
-
-def open_bulk_popup():
-
+def open_bulk_dialog():
+    """Restore the V4 bulk workflow: paste one song name or URL per line."""
     popup = tk.Toplevel(window)
-
-    popup.title("📦 Bulk Download")
-    popup.geometry("650x560")
-    popup.minsize(550, 450)
-
+    popup.title("Bulk Download")
+    popup.geometry("900x640")
+    popup.minsize(720, 520)
+    center_popup(popup)
     popup.transient(window)
     popup.grab_set()
+    popup.columnconfigure(0, weight=1)
+    popup.rowconfigure(1, weight=1)
 
-    popup.columnconfigure(
-        0,
-        weight=1
-    )
+    tk.Label(popup, text="📦 Bulk Download", font=("Arial", 18, "bold")).grid(row=0, column=0, pady=(12, 4))
+    # Notebook tabs keep the existing text-list bulk tool and playlist-link tool together.
+    tabs = ttk.Notebook(popup)
+    tabs.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
+    text_tab = tk.Frame(tabs)
+    playlist_tab = tk.Frame(tabs)
+    tabs.add(text_tab, text="Bulk list")
+    tabs.add(playlist_tab, text="Playlist by link")
+    text_tab.columnconfigure(0, weight=1)
+    text_tab.rowconfigure(0, weight=1)
+    text = tk.Text(text_tab, font=("Consolas", 10), wrap="word")
+    text.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+    tk.Label(text_tab, text="Paste one YouTube link or song/video name per line. Names use the first YouTube search result.").grid(row=1, column=0, padx=8)
 
-    popup.rowconfigure(
-        2,
-        weight=1
-    )
+    # Playlist tab: fetch metadata without downloading, then display a selectable video list.
+    playlist_tab.columnconfigure(0, weight=1)
+    playlist_tab.rowconfigure(2, weight=1)
+    link_row = tk.Frame(playlist_tab)
+    link_row.grid(row=0, column=0, sticky="ew", padx=8, pady=8)
+    link_row.columnconfigure(0, weight=1)
+    playlist_url_var = tk.StringVar()
+    playlist_entry = tk.Entry(link_row, textvariable=playlist_url_var)
+    playlist_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+    playlist_status = tk.StringVar(value="Paste a playlist URL, then choose Load playlist.")
+    playlist_format_var = tk.StringVar(value="Video (MP4)")
+    tk.Label(playlist_tab, text="Download as:").grid(row=1, column=0, sticky="w", padx=8)
+    ttk.Combobox(playlist_tab, textvariable=playlist_format_var, values=["Video (MP4)", "Audio (MP3)"], state="readonly", width=18).grid(row=1, column=0, sticky="e", padx=8)
+    playlist_status_label = tk.Label(playlist_tab, textvariable=playlist_status, anchor="w")
+    playlist_status_label.grid(row=1, column=1, sticky="ew", padx=8)
+    playlist_list = tk.Listbox(playlist_tab, selectmode=tk.EXTENDED, height=12, font=("Arial", 10), activestyle="none")
+    playlist_list.grid(row=2, column=0, sticky="nsew", padx=(8, 5), pady=8)
+    playlist_preview = tk.Label(playlist_tab, text="Select a video to preview", anchor="center", width=34, height=10, wraplength=300)
+    playlist_preview.grid(row=2, column=1, sticky="nsew", padx=(5, 8), pady=8)
+    playlist_tab.columnconfigure(0, weight=3)
+    playlist_tab.columnconfigure(1, weight=2)
+    playlist_items = []
+    playlist_photos = {}  # Keep Tk image references alive while the list is open.
 
-    # -----------------------------------------------------
-    # TITLE
-    # -----------------------------------------------------
+    def entries():
+        return [line.strip() for line in text.get("1.0", tk.END).splitlines() if line.strip()]
 
-    tk.Label(
-        popup,
-        text="📦 Bulk Download",
-        font=("Arial", 18, "bold")
-    ).grid(
-        row=0,
-        column=0,
-        pady=(18, 5)
-    )
-
-    tk.Label(
-        popup,
-        text=(
-            "Put one video/song name or YouTube link per line.\n"
-            "You can also use the existing songs.txt file."
-        ),
-        font=("Arial", 10),
-        justify="center"
-    ).grid(
-        row=1,
-        column=0,
-        pady=(0, 10)
-    )
-
-    # -----------------------------------------------------
-    # TEXT BOX
-    # -----------------------------------------------------
-
-    text_frame = tk.Frame(popup)
-
-    text_frame.grid(
-        row=2,
-        column=0,
-        sticky="nsew",
-        padx=20,
-        pady=5
-    )
-
-    text_frame.columnconfigure(
-        0,
-        weight=1
-    )
-
-    text_frame.rowconfigure(
-        0,
-        weight=1
-    )
-
-    bulk_text = tk.Text(
-        text_frame,
-        font=("Consolas", 11),
-        wrap="word"
-    )
-
-    bulk_text.grid(
-        row=0,
-        column=0,
-        sticky="nsew"
-    )
-
-    scrollbar = ttk.Scrollbar(
-        text_frame,
-        orient="vertical",
-        command=bulk_text.yview
-    )
-
-    scrollbar.grid(
-        row=0,
-        column=1,
-        sticky="ns"
-    )
-
-    bulk_text.config(
-        yscrollcommand=scrollbar.set
-    )
-
-    # -----------------------------------------------------
-    # LOAD songs.txt
-    # -----------------------------------------------------
-
-    def use_songs_file():
-
-        songs = load_songs_file()
-
-        bulk_text.delete(
-            "1.0",
-            tk.END
-        )
-
-        if songs:
-
-            bulk_text.insert(
-                "1.0",
-                "\n".join(songs)
-            )
-
-            status.config(
-                text=f"📂 Loaded {len(songs)} items from songs.txt"
-            )
-
-        else:
-
-            status.config(
-                text="⚠ songs.txt is empty or does not exist."
-            )
-
-    # -----------------------------------------------------
-    # SAVE TO songs.txt
-    # -----------------------------------------------------
-
-    def save_songs():
-
-        content = bulk_text.get(
-            "1.0",
-            tk.END
-        ).strip()
-
-        if not content:
-
-            status.config(
-                text="⚠ Nothing to save."
-            )
-
-            return
-
+    def load_saved():
         try:
+            text.delete("1.0", tk.END)
+            source_file = SONGS_FILE if SONGS_FILE.exists() else LEGACY_SONGS_FILE
+            text.insert("1.0", source_file.read_text(encoding="utf-8"))
+        except OSError:
+            set_status("No saved songs.txt list found yet.")
 
-            with open(
-                "songs.txt",
-                "w",
-                encoding="utf-8"
-            ) as file:
-
-                file.write(
-                    content + "\n"
-                )
-
-            status.config(
-                text="💾 Saved to songs.txt"
-            )
-
-        except Exception as error:
-
-            status.config(
-                text=f"❌ Could not save songs.txt: {error}"
-            )
-
-    # -----------------------------------------------------
-    # START BULK DOWNLOAD
-    # -----------------------------------------------------
-
-    def start_from_text():
-
-        content = bulk_text.get(
-            "1.0",
-            tk.END
-        ).strip()
-
-        if not content:
-
-            status.config(
-                text="⚠ Please enter at least one item."
-            )
-
+    def save_list():
+        values = entries()
+        if not values:
+            set_status("There is nothing to save.")
             return
+        try:
+            SONGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SONGS_FILE.write_text("\n".join(values) + "\n", encoding="utf-8")
+            set_status("Saved your bulk list to songs.txt.")
+        except OSError as error:
+            set_status(f"Could not save songs.txt: {error}")
 
-        songs = [
-            line.strip()
-            for line in content.splitlines()
-            if line.strip()
-        ]
-
-        popup.destroy()
-
-        start_bulk_download(
-            songs
-        )
-
-    # -----------------------------------------------------
-    # START FROM songs.txt
-    # -----------------------------------------------------
-
-    def start_from_file():
-
-        songs = load_songs_file()
-
-        if not songs:
-
-            status.config(
-                text="⚠ songs.txt is empty or missing."
-            )
-
+    def add_bulk(start=False):
+        values = entries()
+        if not values:
+            set_status("Enter at least one item for bulk download.")
             return
-
-        popup.destroy()
-
-        start_bulk_download(
-            songs
+        audio_mode = messagebox.askyesno(
+            "Bulk download format",
+            "Download these items as audio (MP3)?\n\nChoose No to download video (MP4).",
+            parent=popup,
         )
+        format_var.set("Audio (MP3)" if audio_mode else "Video (MP4)")
+        known = [url for url, _ in queue]
+        for value in values:
+            # URLs are passed through. For audio searches, prefix the query
+            # with "audio " so yt-dlp searches for an audio-oriented result.
+            query = f"audio {value}" if audio_mode else value
+            source = value if is_youtube_url(value) else f"ytsearch1:{query}"
+            if source not in known:
+                queue.append((source, value))
+                known.append(source)
+        refresh_queue()
+        popup.destroy()
+        set_status(f"Added {len(values)} bulk items to the queue.")
+        if start:
+            start_queue()
 
-    # -----------------------------------------------------
-    # BUTTONS
-    # -----------------------------------------------------
+    def load_playlist():
+        url = playlist_url_var.get().strip()
+        if not is_youtube_url(url) or "list=" not in url.lower():
+            messagebox.showerror("Playlist link required", "Paste a YouTube playlist URL containing a playlist ID.", parent=popup)
+            return
+        playlist_status.set("Loading playlist videos…")
+        playlist_list.delete(0, tk.END)
+        playlist_items.clear()
+        def worker():
+            try:
+                with YoutubeDL({"quiet": True, "extract_flat": True, "skip_download": True}) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                entries = [item for item in (info.get("entries") or []) if item]
+                def show_entries():
+                    playlist_items.extend(entries)
+                    for i, item in enumerate(entries, 1):
+                        playlist_list.insert(tk.END, f"{i}. {item.get('title', 'Untitled video')}")
+                    playlist_status.set(f"Loaded {len(entries)} videos. Select one to preview; select multiple for selective download.")
+                window.after(0, show_entries)
+            except Exception as error:
+                window.after(0, lambda: playlist_status.set(f"Could not load playlist: {error}"))
+        threading.Thread(target=worker, daemon=True).start()
 
-    button_frame = tk.Frame(popup)
+    def preview_playlist_item(_=None):
+        chosen = playlist_list.curselection()
+        if not chosen:
+            return
+        item = playlist_items[chosen[0]]
+        thumb = item.get("thumbnails", [{}])[-1].get("url") if item.get("thumbnails") else item.get("thumbnail")
+        playlist_preview.config(text=item.get("title", ""), image="")
+        if not thumb or Image is None:
+            return
+        def worker():
+            try:
+                with urlopen(thumb, timeout=12) as response:
+                    image = Image.open(BytesIO(response.read())).convert("RGB")
+                image = ImageOps.fit(image, (320, 180), method=getattr(Image, "Resampling", Image).LANCZOS)
+                photo = ImageTk.PhotoImage(image)
+                window.after(0, lambda: (playlist_photos.update({chosen[0]: photo}), playlist_preview.config(image=photo, text=item.get("title", ""))))
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
-    button_frame.grid(
-        row=3,
-        column=0,
-        pady=15
-    )
+    def download_playlist_selection(all_items=False):
+        selected = list(range(len(playlist_items))) if all_items else list(playlist_list.curselection())
+        if not selected:
+            messagebox.showinfo("Select videos", "Load a playlist and select one or more videos first.", parent=popup)
+            return
+        playlist_var.set(False)  # Each queued item is a single video from the playlist.
+        items = []
+        for index in selected:
+            item = playlist_items[index]
+            video_id = item.get("id")
+            if video_id:
+                items.append((f"https://www.youtube.com/watch?v={video_id}", item.get("title", "Playlist video")))
+        if not items:
+            return
+        format_var.set(playlist_format_var.get())
+        popup.destroy()
+        start_download(items)
 
-    tk.Button(
-        button_frame,
-        text="📂 USE songs.txt",
-        font=("Arial", 10),
-        padx=12,
-        pady=8,
-        command=use_songs_file
-    ).pack(
-        side="left",
-        padx=4
-    )
+    tk.Button(link_row, text="Load playlist", command=load_playlist).grid(row=0, column=1)
+    playlist_list.bind("<<ListboxSelect>>", preview_playlist_item)
+    playlist_preview.bind("<Enter>", lambda _event: play_hover_preview(f"https://www.youtube.com/watch?v={playlist_items[playlist_list.curselection()[0]].get('id')}" ) if playlist_list.curselection() and playlist_items[playlist_list.curselection()[0]].get("id") else None)
+    playlist_preview.bind("<Leave>", stop_hover_preview)
 
-    tk.Button(
-        button_frame,
-        text="💾 SAVE TO songs.txt",
-        font=("Arial", 10),
-        padx=12,
-        pady=8,
-        command=save_songs
-    ).pack(
-        side="left",
-        padx=4
-    )
-
-    tk.Button(
-        button_frame,
-        text="▶ START BULK DOWNLOAD",
-        font=("Arial", 10, "bold"),
-        padx=12,
-        pady=8,
-        command=start_from_text
-    ).pack(
-        side="left",
-        padx=4
-    )
-
-    tk.Button(
-        button_frame,
-        text="❌ CANCEL",
-        font=("Arial", 10),
-        padx=12,
-        pady=8,
-        command=popup.destroy
-    ).pack(
-        side="left",
-        padx=4
-    )
+    buttons = tk.Frame(popup)
+    buttons.grid(row=2, column=0, pady=10)
+    tk.Button(buttons, text="Load songs.txt", command=load_saved).pack(side="left", padx=3)
+    tk.Button(buttons, text="Save songs.txt", command=save_list).pack(side="left", padx=3)
+    tk.Button(buttons, text="Add to queue", command=add_bulk).pack(side="left", padx=3)
+    tk.Button(buttons, text="▶ Start bulk download", font=("Arial", 10, "bold"), command=lambda: add_bulk(True)).pack(side="left", padx=3)
+    tk.Button(buttons, text="⬇ Download all", command=lambda: download_playlist_selection(True)).pack(side="left", padx=3)
+    tk.Button(buttons, text="⬇ Download selected", command=lambda: download_playlist_selection(False)).pack(side="left", padx=3)
+    tk.Button(buttons, text="Cancel", command=popup.destroy).pack(side="left", padx=3)
     apply_theme()
 
 
-# =========================================================
-# START BULK DOWNLOAD
-# =========================================================
+def open_playlist_bulk_dialog():
+    """Download all videos from one pasted playlist link in one action."""
+    popup = tk.Toplevel(window)
+    popup.title("Bulk / Playlist Download")
+    popup.geometry("680x270")
+    popup.resizable(False, False)
+    center_popup(popup)
+    popup.transient(window)
+    popup.grab_set()
 
-def start_bulk_download(songs):
+    tk.Label(popup, text="📚 Bulk / Playlist Download", font=("Arial", 17, "bold")).pack(pady=(18, 8))
+    tk.Label(popup, text="Paste a YouTube playlist link to download every video.").pack(pady=(0, 8))
+    url_var = tk.StringVar()
+    url_entry = tk.Entry(popup, textvariable=url_var, font=("Arial", 11), width=58)
+    url_entry.pack(padx=18, fill="x")
+    url_entry.focus_set()
 
-    global is_downloading
+    mode_var = tk.StringVar(value="video")
+    choices = tk.Frame(popup)
+    choices.pack(pady=10)
+    tk.Radiobutton(choices, text="Video (MP4)", variable=mode_var, value="video").pack(side="left", padx=10)
+    tk.Radiobutton(choices, text="Audio (MP3)", variable=mode_var, value="audio").pack(side="left", padx=10)
 
-    if is_downloading:
+    def download_playlist():
+        url = url_var.get().strip()
+        if not is_youtube_url(url) or "list=" not in url.lower():
+            messagebox.showerror("Playlist link required", "Paste a YouTube playlist URL containing a playlist ID.", parent=popup)
+            return
+        format_var.set("Audio (MP3)" if mode_var.get() == "audio" else "Video (MP4)")
+        playlist_var.set(True)
+        popup.destroy()
+        start_download([(url, "Playlist: " + url)])
 
-        return
+    tk.Button(popup, text="▶ DOWNLOAD PLAYLIST", font=("Arial", 10, "bold"), command=download_playlist).pack(pady=(2, 12))
+    url_entry.bind("<Return>", lambda _: download_playlist())
+    apply_theme()
 
-    folder = folder_var.get().strip()
 
-    if not folder:
+def choose_folder():
+    folder = filedialog.askdirectory(initialdir=folder_var.get())
+    if folder:
+        folder_var.set(folder)
+        save_settings()
 
-        status.config(
-            text="⚠ Please choose a save folder first."
+
+def open_settings():
+    dialog = tk.Toplevel(window)
+    dialog.title("Settings")
+    dialog.geometry("380x210")
+    dialog.resizable(False, False)
+    center_popup(dialog)
+    dialog.transient(window)
+    dialog.grab_set()
+    tk.Label(dialog, text="Settings", font=("Arial", 16, "bold")).pack(pady=(18, 10))
+    tk.Checkbutton(dialog, text="Automatically update yt-dlp on app launch", variable=auto_update_var).pack(anchor="w", padx=28)
+    tk.Label(dialog, text="Auto-update works for Python/source installs.\nPyInstaller builds need to be rebuilt after an update.", justify="left", wraplength=320).pack(anchor="w", padx=28, pady=10)
+    tk.Button(dialog, text="Save settings", command=lambda: (save_settings(), dialog.destroy())).pack(pady=8)
+    apply_theme()
+
+
+def open_update_dialog():
+    global update_now_button
+    dialog = tk.Toplevel(window)
+    dialog.title("Check for yt-dlp update")
+    dialog.geometry("400x205")
+    dialog.resizable(False, False)
+    center_popup(dialog)
+    dialog.transient(window)
+    dialog.grab_set()
+    tk.Label(dialog, text="Check for yt-dlp update", font=("Arial", 15, "bold")).pack(pady=(18, 8))
+    tk.Label(dialog, text=f"Installed version: {YTDLP_VERSION}").pack()
+    tk.Label(dialog, text="Choose Update now to ask pip for the newest version.", wraplength=330).pack(pady=12)
+    update_now_button = tk.Button(dialog, text="↻ UPDATE NOW", font=("Arial", 10, "bold"), command=update_ytdlp)
+    update_now_button.pack()
+    apply_theme()
+
+
+def restore_update_button():
+    if "update_now_button" in globals() and update_now_button.winfo_exists():
+        update_now_button.config(state="normal", text="↻ UPDATE NOW")
+
+
+def update_ytdlp(silent=False):
+    """Update yt-dlp for source installs; bundled EXEs must be rebuilt."""
+    if getattr(sys, "frozen", False):
+        messagebox.showinfo(
+            "yt-dlp update",
+            "This is a PyInstaller build, so yt-dlp is inside the EXE.\n\n"
+            "Update yt-dlp in your development environment, then rebuild the EXE."
         )
-
         return
+    if not silent and not messagebox.askyesno(
+        "Update yt-dlp",
+        f"Installed version: {YTDLP_VERSION}\n\nDownload and install the newest yt-dlp now?"
+    ):
+        return
+    if "update_now_button" in globals() and update_now_button.winfo_exists():
+        update_now_button.config(state="disabled", text="Updating yt-dlp…")
 
-    mode = get_download_mode()
+    def worker():
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                capture_output=True, text=True, check=False
+            )
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or "pip could not complete the update")
+            if silent:
+                window.after(0, lambda: set_status("yt-dlp was checked and updated if a newer version was available. Restart to use an update."))
+            else:
+                window.after(0, lambda: messagebox.showinfo("yt-dlp updated", "yt-dlp was updated. Restart KYT Fetch to use the new version."))
+        except Exception as error:
+            window.after(0, lambda: messagebox.showerror("yt-dlp update failed", str(error)))
+        finally:
+            window.after(0, restore_update_button)
 
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def run_auto_update():
+    """Check once on startup when the user has enabled source updates."""
+    if auto_update_var.get() and not getattr(sys, "frozen", False):
+        update_ytdlp(silent=True)
+
+
+def progress_hook(data):
+    if data.get("status") == "downloading":
+        total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+        amount = data.get("downloaded_bytes", 0)
+        percent = amount / total * 100 if total else 0
+        text = f"{data.get('_percent_str', '0%').strip()}  |  {data.get('_speed_str', '?')}  |  ETA {data.get('_eta_str', '?')}"
+        window.after(0, lambda: (progress_bar.config(value=percent), progress_label.config(text=text)))
+    elif data.get("status") == "finished":
+        window.after(0, lambda: (progress_bar.config(value=100), progress_label.config(text="Processing file…")))
+
+
+def set_controls(enabled):
+    state = "normal" if enabled else "disabled"
+    for control in (search_button, select_button, queue_button, download_button, start_queue_button):
+        control.config(state=state)
+
+
+def start_download(items):
+    global is_downloading
+    if is_downloading:
+        return
+    if not items:
+        set_status("Your queue is empty.")
+        return
+    try:
+        Path(folder_var.get()).expanduser().mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        set_status(f"The save folder cannot be used: {error}")
+        return
+    if playlist_var.get() and len(items) > 1:
+        if not messagebox.askyesno("Playlist option", "Playlist mode is enabled. Each queued playlist link may download many videos. Continue?"):
+            return
     is_downloading = True
-
-    download_button.config(
-        state="disabled"
-    )
-
-    individual_button.config(
-        state="disabled"
-    )
-
-    bulk_button.config(
-        state="disabled"
-    )
-
-    search_button.config(
-        state="disabled"
-    )
-
-    total = len(songs)
-
-    status.config(
-        text=f"📦 Starting bulk download of {total} items..."
-    )
-
-    progress_label.config(
-        text="⏳ Preparing..."
-    )
-
+    set_controls(False)
     progress_bar.config(value=0)
 
     def worker():
-
-        for index, item in enumerate(songs):
-
+        failed = []
+        failure_details = []
+        for number, (url, title) in enumerate(items, 1):
+            window.after(0, lambda n=number, total=len(items), name=title: set_status(f"Downloading {n}/{total}: {name}"))
+            class DownloadLogger:
+                def debug(self, message):
+                    pass
+                def warning(self, message):
+                    pass
+                def error(self, message):
+                    failure_details.append(str(message))
             try:
-
-                number = index + 1
-
-                # -------------------------------------------------
-                # SHOW SEARCH STATUS
-                # -------------------------------------------------
-
-                window.after(
-                    0,
-                    lambda n=number, t=total, s=item:
-                    status.config(
-                        text=f"🔎 Searching {n}/{t}: {s}"
-                    )
-                )
-
-                # -------------------------------------------------
-                # IF IT IS ALREADY A LINK
-                # -------------------------------------------------
-
-                if is_youtube_url(item):
-
-                    url = item
-
-                # -------------------------------------------------
-                # OTHERWISE SEARCH THE NAME
-                # -------------------------------------------------
-
-                else:
-
-                    results = search_song(item)
-
-                    if not results:
-
-                        window.after(
-                            0,
-                            lambda s=item:
-                            status.config(
-                                text=f"❌ No results found for: {s}"
-                            )
-                        )
-
-                        continue
-
-                    video = results[0]
-
-                    video_id = video.get(
-                        "id"
-                    )
-
-                    if not video_id:
-
-                        window.after(
-                            0,
-                            lambda s=item:
-                            status.config(
-                                text=f"❌ No video ID for: {s}"
-                            )
-                        )
-
-                        continue
-
-                    url = (
-                        f"https://youtube.com/watch?v={video_id}"
-                    )
-
-                # -------------------------------------------------
-                # DOWNLOAD
-                # -------------------------------------------------
-
-                window.after(
-                    0,
-                    lambda n=number, t=total, s=item:
-                    status.config(
-                        text=f"⬇ Downloading {n}/{t}: {s}"
-                    )
-                )
-
-                download_video(
-                    url,
-                    folder,
-                    mode,
-                    update_progress
-                )
-
-                window.after(
-                    0,
-                    lambda n=number, t=total, s=item:
-                    status.config(
-                        text=f"✅ Finished {n}/{t}: {s}"
-                    )
-                )
-
+                with YoutubeDL(ydl_options(progress_hook, DownloadLogger())) as ydl:
+                    # yt-dlp returns a non-zero code for failures without always raising an exception.
+                    result_code = ydl.download([url])
+                if result_code:
+                    failed.append(title)
+                    failure_details.append(f"{title}: yt-dlp returned code {result_code}")
             except Exception as error:
-
-                window.after(
-                    0,
-                    lambda s=item, err=str(error):
-                    status.config(
-                        text=f"❌ Failed: {s}\n{err}"
-                    )
-                )
-
-        window.after(
-            0,
-            bulk_download_finished
-        )
-
-    threading.Thread(
-        target=worker,
-        daemon=True
-    ).start()
+                failed.append(title)
+                failure_details.append(f"{title}: {error}")
+                window.after(0, lambda name=title, err=error: set_status(f"Skipped {name}: {err}"))
+        detail = failure_details[-1] if failure_details else ""
+        window.after(0, lambda: finish_download(len(items), failed, detail))
+    threading.Thread(target=worker, daemon=True).start()
 
 
-# =========================================================
-# BULK DOWNLOAD FINISHED
-# =========================================================
+def download_selected():
+    if selected_url:
+        if selected_is_playlist and not messagebox.askyesno(
+            "Download playlist",
+            "This link is a playlist. Download every video in it?",
+            parent=window,
+        ):
+            return
+        # Keep playlist extraction enabled for the selected playlist URL.
+        if selected_is_playlist:
+            playlist_var.set(True)
+        start_download([(selected_url, selected_title or selected_url)])
+    else:
+        set_status("Select a result or paste a YouTube link first.")
 
-def bulk_download_finished():
 
+def start_queue():
+    start_download(list(queue))
+
+
+def finish_download(total, failed, detail=""):
     global is_downloading
-
     is_downloading = False
-
-    download_button.config(
-        state="normal"
-    )
-
-    individual_button.config(
-        state="normal"
-    )
-
-    bulk_button.config(
-        state="normal"
-    )
-
-    search_button.config(
-        state="normal"
-    )
-
-    progress_label.config(
-        text="🎉 Bulk download completed!"
-    )
-
-    status.config(
-        text="✅ All bulk downloads finished!"
-    )
+    set_controls(True)
+    succeeded = total - len(failed)
+    if failed:
+        progress_label.config(text="Finished with some errors")
+        summary = f"Completed {succeeded} of {total} downloads. {len(failed)} failed."
+        set_status(f"{summary} {detail}" if detail else f"{summary} Check the links and try again.")
+    else:
+        progress_label.config(text="All downloads completed ✓")
+        set_status(f"Completed successfully — {succeeded} of {total} downloads finished.")
 
 
 # =========================================================
-# TITLE
+# USER INTERFACE
 # =========================================================
 
-title = tk.Label(
-    window,
-    text="🎵 KuroiYFetch YouTube Downloader",
-    font=("Arial", 23, "bold")
-)
+# ---------------------------------------------------------
+# APP HEADER, THEME SWITCH, AND THREE-DOT MENU
+# ---------------------------------------------------------
 
-title.grid(
-    row=0,
-    column=0,
-    pady=(18, 8)
-)
+header = tk.Frame(window)
+header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 8))
+header.columnconfigure(0, weight=1)
+tk.Label(header, text="🎵 KYT Fetch", font=("Arial", 24, "bold")).grid(row=0, column=0, sticky="w")
+theme_button = tk.Canvas(header, width=60, height=28, highlightthickness=0, cursor="hand2")
+theme_button.grid(row=0, column=1, sticky="e", padx=(0, 10))
+theme_button.bind("<Button-1>", lambda _: toggle_theme())
+menu_button = tk.Menubutton(header, text="⋮", font=("Arial", 18, "bold"), width=2, cursor="hand2", relief="flat")
+menu_button.grid(row=0, column=2, sticky="e")
+app_menu = tk.Menu(menu_button, tearoff=False)
+app_menu.add_command(label="Settings", command=open_settings)
+app_menu.add_command(label="Check update", command=open_update_dialog)
+menu_button.config(menu=app_menu)
+tk.Label(header, text="Search, preview, queue, and download", font=("Arial", 10)).grid(row=1, column=0, sticky="w")
+mode_actions = tk.Frame(window)
+mode_actions.grid(row=1, column=0, pady=(0, 8))
+tk.Button(mode_actions, text="👤 INDIVIDUAL DOWNLOAD", font=("Arial", 10, "bold"), command=lambda: search_entry.focus_set()).pack(side="left", padx=5, ipady=7, ipadx=8)
+tk.Button(mode_actions, text="📦 BULK DOWNLOAD", font=("Arial", 10, "bold"), command=open_bulk_dialog).pack(side="left", padx=5, ipady=7, ipadx=8)
 
-
-# =========================================================
-# MODE BUTTONS
-# =========================================================
-
-mode_frame = tk.Frame(
-    window
-)
-
-mode_frame.grid(
-    row=1,
-    column=0,
-    pady=(0, 12)
-)
-
-
-individual_button = tk.Button(
-    mode_frame,
-    text="👤 INDIVIDUAL DOWNLOAD",
-    font=("Arial", 11, "bold"),
-    padx=18,
-    pady=9,
-    relief="sunken",
-    cursor="hand2",
-    command=switch_individual_mode
-)
-
-individual_button.pack(
-    side="left",
-    padx=5
-)
-
-
-bulk_button = tk.Button(
-    mode_frame,
-    text="📦 BULK DOWNLOAD",
-    font=("Arial", 11, "bold"),
-    padx=18,
-    pady=9,
-    relief="raised",
-    cursor="hand2",
-    command=switch_bulk_mode
-)
-
-bulk_button.pack(
-    side="left",
-    padx=5
-)
-
-
-theme_button = tk.Button(
-    mode_frame,
-    text="🌙 DARK MODE",
-    font=("Arial", 10, "bold"),
-    padx=14,
-    pady=9,
-    cursor="hand2",
-    command=toggle_theme
-)
-
-theme_button.pack(
-    side="left",
-    padx=(18, 5)
-)
-
-
-# =========================================================
-# MAIN CONTENT
-# =========================================================
-
-main_frame = tk.Frame(
-    window
-)
-
-main_frame.grid(
-    row=2,
-    column=0,
-    sticky="nsew",
-    padx=25,
-    pady=5
-)
-
-main_frame.columnconfigure(
-    0,
-    weight=1
-)
-
-main_frame.rowconfigure(
-    2,
-    weight=1
-)
-
-
-# =========================================================
+# ---------------------------------------------------------
 # SEARCH BAR
-# =========================================================
-
-search_frame = tk.Frame(
-    main_frame
-)
-
-search_frame.grid(
-    row=0,
-    column=0,
-    sticky="ew",
-    pady=(0, 12)
-)
-
-search_frame.columnconfigure(
-    1,
-    weight=1
-)
-
-
-# ---------------------------------------------------------
-# YOUTUBE LOGO
 # ---------------------------------------------------------
 
-youtube_logo = tk.Canvas(
-    search_frame,
-    width=55,
-    height=50,
-    highlightthickness=0,
-    bg=window.cget("bg")
-)
-
-youtube_logo.grid(
-    row=0,
-    column=0,
-    padx=(0, 8)
-)
-
-youtube_logo.create_rectangle(
-    5,
-    7,
-    50,
-    43,
-    fill="#FF0000",
-    outline="#FF0000"
-)
-
-youtube_logo.create_polygon(
-    23,
-    15,
-    23,
-    35,
-    38,
-    25,
-    fill="white",
-    outline="white"
-)
-
+search_frame = tk.Frame(window)
+search_frame.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
+search_frame.columnconfigure(0, weight=1)
+search_entry = tk.Entry(search_frame, font=("Arial", 15), fg="gray")
+search_entry.grid(row=0, column=0, sticky="ew", ipady=11, padx=(0, 8))
+search_entry.insert(0, PLACEHOLDER)
+search_entry.bind("<FocusIn>", clear_placeholder)
+search_entry.bind("<FocusOut>", restore_placeholder)
+search_entry.bind("<Return>", lambda _: search())
+search_button = tk.Button(search_frame, text="🔎 SEARCH", font=("Arial", 10, "bold"), command=search)
+search_button.grid(row=0, column=1, padx=(10, 0), ipady=7)
+accent_buttons.append(search_button)
 
 # ---------------------------------------------------------
-# SEARCH ENTRY
+# MAIN CONTENT: SEARCH RESULTS AND PREVIEW PANEL
 # ---------------------------------------------------------
 
-search_entry = tk.Entry(
-    search_frame,
-    font=("Arial", 15),
-    fg="gray",
-    relief="solid",
-    bd=1
-)
-
-search_entry.grid(
-    row=0,
-    column=1,
-    sticky="ew",
-    ipady=9
-)
-
-search_entry.insert(
-    0,
-    SEARCH_PLACEHOLDER
-)
-
-search_entry.bind(
-    "<FocusIn>",
-    clear_placeholder
-)
-
-search_entry.bind(
-    "<FocusOut>",
-    restore_placeholder
-)
-
-search_entry.bind(
-    "<Return>",
-    lambda event: search_from_bar()
-)
-
+content = tk.Frame(window)
+content.grid(row=3, column=0, sticky="nsew", padx=24)
+content.columnconfigure(0, weight=3)
+content.columnconfigure(1, weight=2)
+content.rowconfigure(1, weight=1)
+tk.Label(content, text="Search results", font=("Arial", 13, "bold")).grid(row=0, column=0, sticky="w")
+result_list = tk.Listbox(content, font=("Arial", 11), selectmode=tk.SINGLE, activestyle="none", highlightthickness=1)
+result_list.grid(row=1, column=0, sticky="nsew", padx=(0, 14), pady=(4, 0))
+result_list.bind("<Double-Button-1>", select_result)
+result_list.bind("<<ListboxSelect>>", select_result)
 
 # ---------------------------------------------------------
-# SEARCH BUTTON
+# PREVIEW AND DOWNLOAD QUEUE PANEL
 # ---------------------------------------------------------
 
-search_button = tk.Button(
-    search_frame,
-    text="🔎 SEARCH",
-    font=("Arial", 11, "bold"),
-    padx=18,
-    pady=9,
-    cursor="hand2",
-    command=search_from_bar
-)
-
-search_button.grid(
-    row=0,
-    column=2,
-    padx=(10, 0)
-)
-
-
-# =========================================================
-# RESULTS
-# =========================================================
-
-results_label = tk.Label(
-    main_frame,
-    text="🔎 YouTube Results",
-    font=("Arial", 14, "bold")
-)
-
-results_label.grid(
-    row=1,
-    column=0,
-    sticky="w",
-    pady=(5, 3)
-)
-
-
-result_frame = tk.Frame(
-    main_frame,
-    relief="groove",
-    bd=1
-)
-
-result_frame.grid(
-    row=2,
-    column=0,
-    sticky="nsew"
-)
-
-result_frame.columnconfigure(
-    0,
-    weight=1
-)
-
-result_frame.rowconfigure(
-    0,
-    weight=1
-)
-
-
-result_list = tk.Listbox(
-    result_frame,
-    font=("Arial", 11),
-    selectmode=tk.SINGLE
-)
-
-result_list.grid(
-    row=0,
-    column=0,
-    sticky="nsew",
-    padx=8,
-    pady=8
-)
-
-
-result_scrollbar = ttk.Scrollbar(
-    result_frame,
-    orient="vertical",
-    command=result_list.yview
-)
-
-result_scrollbar.grid(
-    row=0,
-    column=1,
-    sticky="ns",
-    pady=8
-)
-
-result_list.config(
-    yscrollcommand=result_scrollbar.set
-)
-
-result_list.bind("<Double-Button-1>", lambda event: select_result())
+side = tk.Frame(content)
+side.grid(row=0, column=1, rowspan=2, sticky="nsew")
+tk.Label(side, text="Preview", font=("Arial", 13, "bold")).pack(anchor="w")
+# Keep a real 16:9 card for the image.  Previously the queue below it could
+# squeeze the label down to a thin horizontal strip.
+preview_card = tk.Frame(side, width=320, height=180, relief="flat", bd=0)
+preview_card.pack(fill="x", pady=(6, 8))
+preview_card.pack_propagate(False)
+thumbnail_label = tk.Label(preview_card, text="Select a result to preview", anchor="center", font=("Arial", 10))
+thumbnail_label.pack(fill="both", expand=True)
+thumbnail_label.bind("<Enter>", lambda _event: play_hover_preview(selected_url) if selected_url and not selected_is_playlist else None)
+thumbnail_label.bind("<Leave>", stop_hover_preview)
+preview_title = tk.Label(side, text="No preview selected", justify="left", wraplength=320)
+preview_title.pack(anchor="w")
+select_button = tk.Button(side, text="✓ SELECT / PREVIEW", command=select_result)
+select_button.pack(fill="x", pady=(4, 2))
+queue_button = tk.Button(side, text="＋ ADD TO QUEUE", font=("Arial", 10, "bold"), command=add_selected_to_queue)
+queue_button.pack(fill="x", pady=(2, 4))
+accent_buttons.append(queue_button)
+tk.Label(side, text="Download queue", font=("Arial", 13, "bold")).pack(anchor="w", pady=(6, 0))
+# Four rows keep the queue useful while leaving room for the full preview.
+queue_list = tk.Listbox(side, height=3)
+queue_list.pack(fill="x", pady=(4, 2))
+queue_count = tk.Label(side, text="0 items queued")
+queue_count.pack(anchor="w")
+queue_actions = tk.Frame(side)
+queue_actions.pack(fill="x", pady=(3, 0))
+tk.Button(queue_actions, text="Remove", command=remove_from_queue).pack(side="left")
+tk.Button(queue_actions, text="Clear", command=clear_queue).pack(side="left", padx=4)
+tk.Button(queue_actions, text="Import .txt", command=import_queue).pack(side="left")
+bulk_actions = tk.Frame(side)
+bulk_actions.pack(fill="x", pady=(7, 0))
+tk.Button(bulk_actions, text="📦 BULK DOWNLOAD", font=("Arial", 10, "bold"), command=open_bulk_dialog).pack(fill="x")
+tk.Button(bulk_actions, text="📚 BULK / PLAYLIST", font=("Arial", 10, "bold"), command=open_playlist_bulk_dialog).pack(fill="x", pady=(4, 0))
 
 # ---------------------------------------------------------
-# SELECT BUTTON
-# ---------------------------------------------------------
-
-select_button = tk.Button(
-    main_frame,
-    text="✅ SELECT RESULT",
-    font=("Arial", 10, "bold"),
-    padx=18,
-    pady=8,
-    cursor="hand2",
-    command=select_result
-)
-
-select_button.grid(
-    row=3,
-    column=0,
-    pady=8
-)
-
-
-# =========================================================
 # DOWNLOAD OPTIONS
-# =========================================================
-
-download_frame = tk.LabelFrame(
-    main_frame,
-    text="⬇ Download Options",
-    font=("Arial", 12, "bold")
-)
-
-download_frame.grid(
-    row=4,
-    column=0,
-    sticky="ew",
-    pady=8
-)
-
-download_frame.columnconfigure(
-    1,
-    weight=1
-)
-
-
-# ---------------------------------------------------------
-# FORMAT
 # ---------------------------------------------------------
 
-tk.Label(
-    download_frame,
-    text="Format:",
-    font=("Arial", 10, "bold")
-).grid(
-    row=0,
-    column=0,
-    padx=10,
-    pady=9
-)
-
-
-format_menu = ttk.Combobox(
-    download_frame,
-    textvariable=download_mode,
-    values=[
-        "Audio (MP3)",
-        "Video (MP4)"
-    ],
-    state="readonly",
-    width=20
-)
-
-format_menu.grid(
-    row=0,
-    column=1,
-    sticky="w",
-    padx=5,
-    pady=9
-)
-
+options = tk.LabelFrame(window, text="Download options", font=("Arial", 11, "bold"))
+options.grid(row=4, column=0, sticky="ew", padx=24, pady=10)
+options.columnconfigure(4, weight=1)
+tk.Label(options, text="Format:").grid(row=0, column=0, padx=(10, 4), pady=8)
+ttk.Combobox(options, textvariable=format_var, values=["Audio (MP3)", "Video (MP4)"], state="readonly", width=14).grid(row=0, column=1, pady=8)
+tk.Label(options, text="Quality:").grid(row=0, column=2, padx=(16, 4))
+ttk.Combobox(options, textvariable=quality_var, values=list(QUALITY_FORMATS), state="readonly", width=16).grid(row=0, column=3)
+tk.Checkbutton(options, text="Download entire playlist", variable=playlist_var).grid(row=0, column=4, padx=16)
+tk.Label(options, text="Save folder:").grid(row=1, column=0, padx=(10, 4), pady=(0, 9))
+tk.Entry(options, textvariable=folder_var).grid(row=1, column=1, columnspan=3, sticky="ew", pady=(0, 9))
+tk.Button(options, text="Browse", command=choose_folder).grid(row=1, column=4, padx=(8, 10), pady=(0, 9))
 
 # ---------------------------------------------------------
-# FOLDER
+# DOWNLOAD ACTIONS, PROGRESS, AND STATUS
 # ---------------------------------------------------------
 
-tk.Label(
-    download_frame,
-    text="Save folder:",
-    font=("Arial", 10, "bold")
-).grid(
-    row=1,
-    column=0,
-    padx=10,
-    pady=9
-)
+actions = tk.Frame(window)
+actions.grid(row=5, column=0, pady=(0, 4))
+download_button = tk.Button(actions, text="⬇ DOWNLOAD SELECTED", font=("Arial", 11, "bold"), command=download_selected)
+download_button.pack(side="left", padx=4, ipady=6)
+start_queue_button = tk.Button(actions, text="▶ START QUEUE", font=("Arial", 11, "bold"), command=start_queue)
+start_queue_button.pack(side="left", padx=4, ipady=6)
+accent_buttons.extend((download_button, start_queue_button))
+progress_bar = ttk.Progressbar(window, orient="horizontal", mode="determinate", maximum=100)
+progress_bar.grid(row=6, column=0, sticky="ew", padx=24, pady=(4, 2))
+progress_label = tk.Label(window, text="")
+progress_label.grid(row=7, column=0)
+status_var = tk.StringVar(value="Ready. Search for a video or paste a link.")
+tk.Label(window, textvariable=status_var, anchor="w").grid(row=8, column=0, sticky="ew", padx=24, pady=(3, 12))
 
-
-folder_entry = tk.Entry(
-    download_frame,
-    textvariable=folder_var,
-    font=("Arial", 10)
-)
-
-folder_entry.grid(
-    row=1,
-    column=1,
-    sticky="ew",
-    padx=5,
-    pady=9
-)
-
-
-browse_button = tk.Button(
-    download_frame,
-    text="📁 Browse",
-    command=choose_folder,
-    cursor="hand2"
-)
-
-browse_button.grid(
-    row=1,
-    column=2,
-    padx=10,
-    pady=9
-)
-
-
-# =========================================================
-# DOWNLOAD BUTTON
-# =========================================================
-
-download_button = tk.Button(
-    main_frame,
-    text="⬇ DOWNLOAD",
-    font=("Arial", 13, "bold"),
-    padx=30,
-    pady=11,
-    cursor="hand2",
-    command=download_current
-)
-
-download_button.grid(
-    row=5,
-    column=0,
-    pady=10
-)
-
-
-# =========================================================
-# PROGRESS
-# =========================================================
-
-progress_bar = ttk.Progressbar(
-    main_frame,
-    orient="horizontal",
-    mode="determinate",
-    maximum=100
-)
-
-progress_bar.grid(
-    row=6,
-    column=0,
-    sticky="ew",
-    pady=(5, 2)
-)
-
-progress_label = tk.Label(
-    main_frame,
-    text="",
-    font=("Arial", 10)
-)
-
-progress_label.grid(
-    row=6,
-    column=0,
-    pady=3
-)
-
-
-# =========================================================
-# STATUS
-# =========================================================
-
-status = tk.Label(
-    main_frame,
-    text="Ready. Individual Download mode.",
-    font=("Arial", 10),
-    justify="left",
-    anchor="w"
-)
-
-status.grid(
-    row=7,
-    column=0,
-    sticky="ew",
-    pady=5
-)
-
-
-# Kept intentionally subtle so it does not compete with download status text.
-copyright_label = tk.Label(
-    window,
-    text="© FAHIM AF",
-    font=("Arial", 7)
-)
-
-copyright_label.grid(
-    row=3,
-    column=0,
-    pady=(0, 8)
-)
-
-
-# =========================================================
-# KEYBOARD SHORTCUT
-# =========================================================
-
-window.bind(
-    "<Control-f>",
-    lambda event: search_entry.focus_set()
-)
-
+window.bind("<Control-f>", lambda _: search_entry.focus_set())
+window.protocol("WM_DELETE_WINDOW", lambda: (save_settings(), window.destroy()))
 apply_theme()
-
-
-# =========================================================
-# START
-# =========================================================
-
+window.after(1000, run_auto_update)
 window.mainloop()

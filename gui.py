@@ -5,10 +5,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import urlopen
 
 from yt_dlp import YoutubeDL
@@ -54,6 +57,9 @@ thumbnail_image = None
 accent_buttons = []
 preview_request_id = 0
 preview_player = None
+hover_request_id = 0
+stop_queue_event = threading.Event()
+last_progress_update = 0.0
 
 
 # =========================================================
@@ -131,6 +137,22 @@ def is_youtube_url(text):
     return text.startswith(("http://", "https://")) and ("youtube.com" in text or "youtu.be" in text)
 
 
+def youtube_video_id(url):
+    """Read common YouTube video links without waiting for yt-dlp."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    parts = parsed.path.strip("/").split("/")
+    if host == "youtu.be":
+        video_id = parts[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        video_id = (parse_qs(parsed.query).get("v") or [None])[0]
+        if not video_id and len(parts) > 1 and parts[0] in ("shorts", "live", "embed"):
+            video_id = parts[1]
+    else:
+        return None
+    return video_id if video_id and len(video_id) == 11 and all(c.isalnum() or c in "-_" for c in video_id) else None
+
+
 def get_video_format():
     return QUALITY_FORMATS[quality_var.get()]
 
@@ -144,6 +166,8 @@ def ydl_options(progress_hook=None, logger=None):
         # Playlist links from the search bar enable this before download.
         "noplaylist": not playlist_var.get(),
         "progress_hooks": [progress_hook] if progress_hook else [],
+        # Fetch several fragments at once for DASH/HLS streams when available.
+        "concurrent_fragment_downloads": 4,
     }
     if logger is not None:
         options["logger"] = logger
@@ -152,10 +176,20 @@ def ydl_options(progress_hook=None, logger=None):
     has_ffmpeg = os.path.isfile(bundled_ffmpeg) or bool(shutil.which("ffmpeg"))
     if os.path.isdir(FFMPEG_DIR) and os.path.isfile(bundled_ffmpeg):
         options["ffmpeg_location"] = FFMPEG_DIR
-    if format_var.get() == "Audio (MP3)":
+    if format_var.get() in ("Audio (MP3)", "Audio (WAV)"):
+        codec = "mp3" if format_var.get() == "Audio (MP3)" else "wav"
+        audio_processors = [{"key": "FFmpegExtractAudio", "preferredcodec": codec}]
+        if codec == "mp3":
+            audio_processors[0]["preferredquality"] = "192"
+        # YouTube metadata can provide title/artist/album; yt-dlp embeds those
+        # tags. MP3 supports embedded cover art; WAV keeps the thumbnail beside it.
+        audio_processors.append({"key": "FFmpegMetadata", "add_metadata": True})
+        if codec == "mp3":
+            audio_processors.append({"key": "EmbedThumbnail"})
         options.update({
             "format": "bestaudio/best",
-            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+            "writethumbnail": True,
+            "postprocessors": audio_processors,
         })
     else:
         if has_ffmpeg:
@@ -172,7 +206,14 @@ def set_status(text):
     status_var.set(text)
 
 
-def show_thumbnail(url, title="", request_id=None):
+@lru_cache(maxsize=128)
+def fetch_thumbnail(url):
+    """Reuse downloaded thumbnail bytes when revisiting a result."""
+    with urlopen(url, timeout=12) as response:
+        return response.read()
+
+
+def show_thumbnail(url, title="", request_id=None, video_id=None):
     """Load an optional preview without freezing Tk's event loop."""
     global thumbnail_image, preview_request_id
     if request_id is None:
@@ -183,7 +224,7 @@ def show_thumbnail(url, title="", request_id=None):
         return
     preview_title.config(text=title or "No preview selected")
     thumbnail_label.config(image="", text="Loading thumbnail…")
-    if not url:
+    if not url and not video_id:
         thumbnail_label.config(text="Thumbnail unavailable")
         return
     if Image is None:
@@ -192,22 +233,32 @@ def show_thumbnail(url, title="", request_id=None):
 
     def worker():
         try:
-            with urlopen(url, timeout=12) as response:
-                image = Image.open(BytesIO(response.read()))
+            # Some YouTube thumbnails return 404 or expire. Try standard sizes too.
+            candidates = [url] if url else []
+            if video_id:
+                candidates.extend(f"https://i.ytimg.com/vi/{video_id}/{size}.jpg" for size in ("hqdefault", "mqdefault", "default"))
+            for candidate in dict.fromkeys(candidates):
+                try:
+                    image = Image.open(BytesIO(fetch_thumbnail(candidate)))
+                    image.load()
+                    break
+                except Exception:
+                    continue
+            else:
+                raise ValueError("No available thumbnail")
             # Fit to a 16:9 preview card: no stretched, tiny, or ultra-wide art.
             resampling = getattr(Image, "Resampling", Image).LANCZOS
             image = ImageOps.fit(image.convert("RGB"), (320, 180), method=resampling)
-            photo = ImageTk.PhotoImage(image)
-            window.after(0, lambda: finish(photo, request_id))
+            window.after(0, lambda: finish(image, request_id))
         except Exception:
             window.after(0, lambda: thumbnail_label.config(image="", text="Thumbnail unavailable") if request_id == preview_request_id else None)
 
-    def finish(photo, completed_request_id):
+    def finish(image, completed_request_id):
         global thumbnail_image
         if completed_request_id != preview_request_id:
             return
-        thumbnail_image = photo  # retain reference; Tk otherwise removes it
-        thumbnail_label.config(image=photo, text="")
+        thumbnail_image = ImageTk.PhotoImage(image)  # Tk images belong on the UI thread
+        thumbnail_label.config(image=thumbnail_image, text="")
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -235,7 +286,8 @@ def load_preview(url, fallback_title):
 
 def stop_hover_preview(_event=None):
     """Stop a hover video preview when the pointer leaves its thumbnail."""
-    global preview_player
+    global preview_player, hover_request_id
+    hover_request_id += 1  # Invalidate any stream lookup still in progress.
     if preview_player and preview_player.poll() is None:
         preview_player.terminate()
     preview_player = None
@@ -243,12 +295,13 @@ def stop_hover_preview(_event=None):
 
 def play_hover_preview(url):
     """Use ffplay, when available, to play a muted hover preview in its own window."""
-    global preview_player
+    global preview_player, hover_request_id
+    stop_hover_preview()
+    request_id = hover_request_id
     ffplay = shutil.which("ffplay") or os.path.join(FFMPEG_DIR, "ffplay.exe")
     if not os.path.exists(ffplay):
         set_status("Hover video preview needs ffplay. Install FFmpeg with ffplay to enable it.")
         return
-    stop_hover_preview()
     def worker():
         try:
             with YoutubeDL({"quiet": True, "format": "best[height<=480]/best"}) as ydl:
@@ -257,6 +310,8 @@ def play_hover_preview(url):
             if stream_url:
                 def launch():
                     global preview_player
+                    if request_id != hover_request_id:
+                        return
                     preview_player = subprocess.Popen([ffplay, "-autoexit", "-loglevel", "error", "-an", stream_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     # Surface launch failures instead of silently swallowing them.
                     window.after(1200, lambda: set_status("Live preview is playing in the FFplay window." if preview_player and preview_player.poll() is None else "FFplay could not play this preview. Check that FFmpeg/ffplay is installed and on PATH."))
@@ -264,7 +319,7 @@ def play_hover_preview(url):
             else:
                 window.after(0, lambda: set_status("No playable preview stream was found for this video."))
         except Exception as error:
-            window.after(0, lambda: set_status(f"Could not start live preview: {error}"))
+            window.after(0, lambda message=str(error): set_status(f"Could not start live preview: {message}"))
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -365,6 +420,34 @@ def search():
     selected_is_playlist = False
     set_status("Searching…")
 
+    video_id = youtube_video_id(query) if is_youtube_url(query) else None
+    if video_id and "list=" not in query.lower():
+        # A video ID is enough to select and preview a pasted link immediately.
+        # oEmbed supplies the title in the background without a full yt-dlp extraction.
+        selected_url = f"https://www.youtube.com/watch?v={video_id}"
+        selected_title = "YouTube video"
+        current_url = selected_url
+        show_thumbnail(None, selected_title, video_id=video_id)
+        set_status("Link ready. Download or add it to the queue.")
+
+        def fetch_title():
+            global selected_title
+            try:
+                endpoint = "https://www.youtube.com/oembed?" + urlencode({"url": current_url, "format": "json"})
+                with urlopen(endpoint, timeout=4) as response:
+                    title = json.load(response).get("title")
+                def display_title():
+                    global selected_title
+                    if selected_url == current_url and title:
+                        selected_title = title
+                        preview_title.config(text=title)
+                window.after(0, display_title)
+            except Exception:
+                pass  # The link remains usable if title lookup fails.
+        threading.Thread(target=fetch_title, daemon=True).start()
+        search_button.config(state="normal")
+        return
+
     def worker():
         global results, selected_url, selected_title, selected_is_playlist
         try:
@@ -408,7 +491,7 @@ def search():
             results = data.get("entries", []) if data else []
             window.after(0, render_results)
         except Exception as error:
-            window.after(0, lambda: set_status(f"Search failed: {error}"))
+            window.after(0, lambda message=str(error): set_status(f"Search failed: {message}"))
         finally:
             window.after(0, lambda: search_button.config(state="normal"))
     threading.Thread(target=worker, daemon=True).start()
@@ -437,8 +520,11 @@ def select_result(_=None):
     selected_url = f"https://youtube.com/watch?v={video_id}"
     selected_title = video.get("title", "Selected video")
     selected_is_playlist = False
-    # Clicking any result now retrieves complete metadata and a correctly sized preview.
-    load_preview(selected_url, selected_title)
+    # Flat search results usually include a thumbnail. Avoid a second yt-dlp
+    # extraction just to display it. YouTube's standard thumbnail is a fallback.
+    thumbnails = video.get("thumbnails") or []
+    image_url = video.get("thumbnail") or next((t.get("url") for t in reversed(thumbnails) if t.get("url")), None)
+    show_thumbnail(image_url, selected_title, video_id=video_id)
     set_status(f"Selected: {selected_title}")
 
 
@@ -525,7 +611,7 @@ def open_bulk_dialog():
     playlist_status = tk.StringVar(value="Paste a playlist URL, then choose Load playlist.")
     playlist_format_var = tk.StringVar(value="Video (MP4)")
     tk.Label(playlist_tab, text="Download as:").grid(row=1, column=0, sticky="w", padx=8)
-    ttk.Combobox(playlist_tab, textvariable=playlist_format_var, values=["Video (MP4)", "Audio (MP3)"], state="readonly", width=18).grid(row=1, column=0, sticky="e", padx=8)
+    ttk.Combobox(playlist_tab, textvariable=playlist_format_var, values=["Video (MP4)", "Audio (MP3)", "Audio (WAV)"], state="readonly", width=18).grid(row=1, column=0, sticky="e", padx=8)
     playlist_status_label = tk.Label(playlist_tab, textvariable=playlist_status, anchor="w")
     playlist_status_label.grid(row=1, column=1, sticky="ew", padx=8)
     playlist_list = tk.Listbox(playlist_tab, selectmode=tk.EXTENDED, height=12, font=("Arial", 10), activestyle="none")
@@ -570,7 +656,11 @@ def open_bulk_dialog():
             "Download these items as audio (MP3)?\n\nChoose No to download video (MP4).",
             parent=popup,
         )
-        format_var.set("Audio (MP3)" if audio_mode else "Video (MP4)")
+        if audio_mode:
+            audio_choice = messagebox.askyesno("Audio type", "Save audio as WAV?\n\nChoose No for MP3.", parent=popup)
+            format_var.set("Audio (WAV)" if audio_choice else "Audio (MP3)")
+        else:
+            format_var.set("Video (MP4)")
         known = [url for url, _ in queue]
         for value in values:
             # URLs are passed through. For audio searches, prefix the query
@@ -606,7 +696,7 @@ def open_bulk_dialog():
                     playlist_status.set(f"Loaded {len(entries)} videos. Select one to preview; select multiple for selective download.")
                 window.after(0, show_entries)
             except Exception as error:
-                window.after(0, lambda: playlist_status.set(f"Could not load playlist: {error}"))
+                window.after(0, lambda message=str(error): playlist_status.set(f"Could not load playlist: {message}"))
         threading.Thread(target=worker, daemon=True).start()
 
     def preview_playlist_item(_=None):
@@ -620,11 +710,15 @@ def open_bulk_dialog():
             return
         def worker():
             try:
-                with urlopen(thumb, timeout=12) as response:
-                    image = Image.open(BytesIO(response.read())).convert("RGB")
+                image = Image.open(BytesIO(fetch_thumbnail(thumb))).convert("RGB")
                 image = ImageOps.fit(image, (320, 180), method=getattr(Image, "Resampling", Image).LANCZOS)
-                photo = ImageTk.PhotoImage(image)
-                window.after(0, lambda: (playlist_photos.update({chosen[0]: photo}), playlist_preview.config(image=photo, text=item.get("title", ""))))
+                def display():
+                    if not popup.winfo_exists() or playlist_list.curselection() != chosen:
+                        return
+                    photo = ImageTk.PhotoImage(image)
+                    playlist_photos[chosen[0]] = photo
+                    playlist_preview.config(image=photo, text=item.get("title", ""))
+                window.after(0, display)
             except Exception:
                 pass
         threading.Thread(target=worker, daemon=True).start()
@@ -685,14 +779,15 @@ def open_playlist_bulk_dialog():
     choices = tk.Frame(popup)
     choices.pack(pady=10)
     tk.Radiobutton(choices, text="Video (MP4)", variable=mode_var, value="video").pack(side="left", padx=10)
-    tk.Radiobutton(choices, text="Audio (MP3)", variable=mode_var, value="audio").pack(side="left", padx=10)
+    tk.Radiobutton(choices, text="Audio (MP3)", variable=mode_var, value="mp3").pack(side="left", padx=10)
+    tk.Radiobutton(choices, text="Audio (WAV)", variable=mode_var, value="wav").pack(side="left", padx=10)
 
     def download_playlist():
         url = url_var.get().strip()
         if not is_youtube_url(url) or "list=" not in url.lower():
             messagebox.showerror("Playlist link required", "Paste a YouTube playlist URL containing a playlist ID.", parent=popup)
             return
-        format_var.set("Audio (MP3)" if mode_var.get() == "audio" else "Video (MP4)")
+        format_var.set({"mp3": "Audio (MP3)", "wav": "Audio (WAV)"}.get(mode_var.get(), "Video (MP4)"))
         playlist_var.set(True)
         popup.destroy()
         start_download([(url, "Playlist: " + url)])
@@ -776,7 +871,7 @@ def update_ytdlp(silent=False):
             else:
                 window.after(0, lambda: messagebox.showinfo("yt-dlp updated", "yt-dlp was updated. Restart KYT Fetch to use the new version."))
         except Exception as error:
-            window.after(0, lambda: messagebox.showerror("yt-dlp update failed", str(error)))
+            window.after(0, lambda message=str(error): messagebox.showerror("yt-dlp update failed", message))
         finally:
             window.after(0, restore_update_button)
 
@@ -790,7 +885,12 @@ def run_auto_update():
 
 
 def progress_hook(data):
+    global last_progress_update
     if data.get("status") == "downloading":
+        now = time.monotonic()
+        if now - last_progress_update < 0.15:
+            return  # Avoid flooding the UI with progress callbacks.
+        last_progress_update = now
         total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
         amount = data.get("downloaded_bytes", 0)
         percent = amount / total * 100 if total else 0
@@ -821,6 +921,14 @@ def start_download(items):
     if playlist_var.get() and len(items) > 1:
         if not messagebox.askyesno("Playlist option", "Playlist mode is enabled. Each queued playlist link may download many videos. Continue?"):
             return
+    # Read Tk variables on the UI thread once. Workers use this snapshot.
+    try:
+        download_options = ydl_options(progress_hook)
+    except OSError as error:
+        set_status(f"The save folder cannot be used: {error}")
+        return
+    stop_queue_event.clear()
+    stop_queue_button.config(state="normal")
     is_downloading = True
     set_controls(False)
     progress_bar.config(value=0)
@@ -828,7 +936,11 @@ def start_download(items):
     def worker():
         failed = []
         failure_details = []
+        attempted = 0
         for number, (url, title) in enumerate(items, 1):
+            if stop_queue_event.is_set():
+                break
+            attempted += 1
             window.after(0, lambda n=number, total=len(items), name=title: set_status(f"Downloading {n}/{total}: {name}"))
             class DownloadLogger:
                 def debug(self, message):
@@ -838,7 +950,7 @@ def start_download(items):
                 def error(self, message):
                     failure_details.append(str(message))
             try:
-                with YoutubeDL(ydl_options(progress_hook, DownloadLogger())) as ydl:
+                with YoutubeDL({**download_options, "logger": DownloadLogger()}) as ydl:
                     # yt-dlp returns a non-zero code for failures without always raising an exception.
                     result_code = ydl.download([url])
                 if result_code:
@@ -849,7 +961,7 @@ def start_download(items):
                 failure_details.append(f"{title}: {error}")
                 window.after(0, lambda name=title, err=error: set_status(f"Skipped {name}: {err}"))
         detail = failure_details[-1] if failure_details else ""
-        window.after(0, lambda: finish_download(len(items), failed, detail))
+        window.after(0, lambda: finish_download(attempted, failed, detail, len(items)))
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -873,12 +985,22 @@ def start_queue():
     start_download(list(queue))
 
 
-def finish_download(total, failed, detail=""):
+def stop_queue():
+    stop_queue_event.set()
+    stop_queue_button.config(state="disabled")
+    set_status("Stopping after the current download…")
+
+
+def finish_download(total, failed, detail="", planned=None):
     global is_downloading
     is_downloading = False
     set_controls(True)
+    stop_queue_button.config(state="disabled")
     succeeded = total - len(failed)
-    if failed:
+    if planned is not None and total < planned:
+        progress_label.config(text="Queue stopped")
+        set_status(f"Stopped after {total} of {planned} items. {succeeded} completed, {len(failed)} failed.")
+    elif failed:
         progress_label.config(text="Finished with some errors")
         summary = f"Completed {succeeded} of {total} downloads. {len(failed)} failed."
         set_status(f"{summary} {detail}" if detail else f"{summary} Check the links and try again.")
@@ -993,7 +1115,7 @@ options = tk.LabelFrame(window, text="Download options", font=("Arial", 11, "bol
 options.grid(row=4, column=0, sticky="ew", padx=24, pady=10)
 options.columnconfigure(4, weight=1)
 tk.Label(options, text="Format:").grid(row=0, column=0, padx=(10, 4), pady=8)
-ttk.Combobox(options, textvariable=format_var, values=["Audio (MP3)", "Video (MP4)"], state="readonly", width=14).grid(row=0, column=1, pady=8)
+ttk.Combobox(options, textvariable=format_var, values=["Video (MP4)", "Audio (MP3)", "Audio (WAV)"], state="readonly", width=14).grid(row=0, column=1, pady=8)
 tk.Label(options, text="Quality:").grid(row=0, column=2, padx=(16, 4))
 ttk.Combobox(options, textvariable=quality_var, values=list(QUALITY_FORMATS), state="readonly", width=16).grid(row=0, column=3)
 tk.Checkbutton(options, text="Download entire playlist", variable=playlist_var).grid(row=0, column=4, padx=16)
@@ -1011,6 +1133,8 @@ download_button = tk.Button(actions, text="⬇ DOWNLOAD SELECTED", font=("Arial"
 download_button.pack(side="left", padx=4, ipady=6)
 start_queue_button = tk.Button(actions, text="▶ START QUEUE", font=("Arial", 11, "bold"), command=start_queue)
 start_queue_button.pack(side="left", padx=4, ipady=6)
+stop_queue_button = tk.Button(actions, text="Stop after current", command=stop_queue, state="disabled")
+stop_queue_button.pack(side="left", padx=4)
 accent_buttons.extend((download_button, start_queue_button))
 progress_bar = ttk.Progressbar(window, orient="horizontal", mode="determinate", maximum=100)
 progress_bar.grid(row=6, column=0, sticky="ew", padx=24, pady=(4, 2))
